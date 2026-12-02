@@ -4,7 +4,7 @@
 
 Explorador de fractales 3D en tiempo real para Windows, desarrollado en Rust con wgpu. Puedes volar por el interior de una esponja de Menger, combinar fórmulas fractales y exportar tus renders en PNG.
 
-Es un proyecto experimental desarrollado mediante *vibe coding*, con la ayuda de OpenAI.
+Es un proyecto experimental desarrollado mediante *vibe coding*, con la ayuda de asistentes de IA de OpenAI y Anthropic.
 
 ## Qué puedes hacer
 
@@ -12,7 +12,8 @@ Es un proyecto experimental desarrollado mediante *vibe coding*, con la ayuda de
 - Ajustar los parámetros de cada fórmula y combinar varias mediante mutaciones.
 - Iluminar la escena con HDRI tanto en Path Traced como en Ambient + AO, y combinarlo con una luz direccional.
 - Elegir entre los materiales Diffuse, Standard y Matcap, y ajustar niebla, exposición y profundidad de campo.
-- Guardar configuraciones en una galería de presets con miniaturas y recuperar los ajustes de arranque con **Reset to Defaults**.
+- Guardar proyectos con sus presets y miniaturas, y exportar o importar cada preset como fichero `.mvpreset`.
+- Navegar con el visor en CPU o en GPU, con resolución adaptativa mientras te mueves y refinado al parar.
 - Renderizar a una resolución independiente del visor y guardar el resultado en `renders/`.
 - Reducir el ruido del visor y de los renders PNG con Open Image Denoise por CPU o GPU.
 
@@ -47,3 +48,5 @@ Descarga el paquete oficial para Windows x64 de [Open Image Denoise 2.x](https:/
 ## Licencia
 
 GNU General Public License v3.0 (GPL-3.0-only). El texto completo está en [COPYING](COPYING).
+
+Las licencias de las dependencias y de la fuente Roboto están en [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

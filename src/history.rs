@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::collections::VecDeque;
 
 use super::{App, PRESET_VALUE_COUNT};
@@ -6,10 +8,16 @@ const HISTORY_LIMIT: usize = 128;
 
 #[derive(Clone, PartialEq)]
 struct Snapshot {
+    graph_project: Option<std::sync::Arc<mengervibes::math_graph::Project>>,
+    scene_graph: Option<super::graph_workspace::scene::SceneGraph>,
+    workspace_layouts: super::graph_workspace::WorkspaceLayouts,
+    initial_trees: super::graph_workspace::InitialTrees,
     scene: [f32; PRESET_VALUE_COUNT],
     hdri: Option<super::hdri::Panorama>,
     output_size: [u32; 2],
     output_samples: u32,
+    render_device: crate::cpu_render::Device,
+    cpu_threads: Option<usize>,
     output_denoise: Option<crate::denoise::Backend>,
     viewport_denoise: Option<crate::denoise::Backend>,
     viewport_denoise_interval: u32,
@@ -23,10 +31,16 @@ struct Snapshot {
 impl Snapshot {
     fn capture(app: &App) -> Self {
         Self {
+            graph_project: app.graph_workspace.snapshot(),
+            scene_graph: app.graph_workspace.scene.clone(),
+            workspace_layouts: app.graph_workspace.initial_layouts(),
+            initial_trees: app.graph_workspace.initial_trees(),
             scene: app.preset_values(),
             hdri: app.hdri.clone(),
             output_size: [app.output.width, app.output.height],
             output_samples: app.output.samples,
+            render_device: app.output.device,
+            cpu_threads: app.output.cpu_threads,
             output_denoise: app.output.denoise,
             viewport_denoise: app.output.viewport_denoise,
             viewport_denoise_interval: app.output.viewport_denoise_interval,
@@ -39,10 +53,14 @@ impl Snapshot {
     }
 
     fn restore(self, app: &mut App) {
+        app.graph_workspace.restore(self.graph_project, self.workspace_layouts, self.initial_trees);
+        app.graph_workspace.scene = self.scene_graph;
         app.restore_scene(&self.scene);
         if app.hdri != self.hdri { app.set_hdri(self.hdri); }
         [app.output.width, app.output.height] = self.output_size;
         app.output.samples = self.output_samples;
+        app.output.device = self.render_device;
+        app.output.cpu_threads = self.cpu_threads;
         app.output.denoise = self.output_denoise;
         app.output.viewport_denoise = self.viewport_denoise;
         app.output.viewport_denoise_interval = self.viewport_denoise_interval;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Offline comparison of the three primary-ray samplers.
 use crate::{App, CAMERA_UNIFORM_BYTES, Camera, FRACTAL_SHADER, Fractal, MutationStage, hdri};
 use std::path::Path;
@@ -157,9 +159,9 @@ impl Probe {
             label: None, size: u64::from(stride * REFERENCE), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let environment = hdri::upload(&device, &queue, 1, 1, &[0.0; 3]);
+        let environment = hdri::from_rgb(1, 1, &[0.0; 3]);
         let blue_noise = crate::pixel_sampling::blue_noise_view(&device, &queue);
-        let camera = hdri::bind(&device, &camera_layout, &uniforms, &environment, &blue_noise);
+        let camera = hdri::bind(&device, &queue, &camera_layout, &uniforms, &environment, &blue_noise);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None, size: wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,

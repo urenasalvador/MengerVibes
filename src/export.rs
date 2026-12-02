@@ -1,54 +1,32 @@
-use std::{fs::{self, OpenOptions}, path::PathBuf, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::Sender}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use crate::{denoise, noise_sampling};
+// SPDX-License-Identifier: GPL-3.0-only
 
-const TILE_SIZE: u32 = 128;
-const MAX_SAMPLE_BATCH: u32 = 8;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+use std::{path::{Path, PathBuf}, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::Sender}};
+
+use mengervibes::{math_graph::{Id, Project}, render_engine::{self, CpuDirect, PngTarget}};
+use crate::{denoise, gpu_render::still::{GpuStill, Pipelines, Request}};
 
 pub enum Update {
+    Compiling(f32),
     Progress(f32),
     Denoising(denoise::Backend),
     Finished(Result<PathBuf, String>),
 }
 
-pub struct Request {
-    pub width: u32,
-    pub height: u32,
-    pub samples: u32,
-    pub noise: noise_sampling::Settings,
-    pub time_limit: Duration,
-    pub denoise: Option<denoise::Backend>,
-    pub uniforms: [f32; super::CAMERA_UNIFORM_FLOATS],
-    pub environment: Option<super::hdri::Environment>,
-}
-
-// The GPU cannot be interrupted mid-submission. Small submissions bound the
-// amount of work already queued, while this detects sustained slowdowns.
-#[derive(Default)]
-struct RenderWatchdog { slow_batches: u32 }
-impl RenderWatchdog {
-    fn observe(&mut self, elapsed: Duration) -> Result<(), String> {
-        if elapsed >= Duration::from_millis(1000) {
-            return Err("Render stopped: GPU work took too long. Lower Detail quality in Surface and try again.".into());
-        }
-        if elapsed >= Duration::from_millis(400) {
-            self.slow_batches += 1;
-        } else {
-            self.slow_batches = 0;
-        }
-        if self.slow_batches >= 2 {
-            return Err("Render stopped: GPU is responding slowly. Lower Detail quality in Surface and try again.".into());
-        }
-        Ok(())
-    }
-}
-
-pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, pipelines: Arc<OnceLock<Pipelines>>, request: Request, cancel: Arc<AtomicBool>, updates: Sender<Update>, window: Arc<winit::window::Window>) {
+pub fn spawn_gpu(project: Arc<Project>, tree: Id, device: wgpu::Device, queue: wgpu::Queue, pipelines: Arc<OnceLock<Pipelines>>, source: Arc<str>, request: Request, cancel: Arc<AtomicBool>, updates: Sender<Update>, window: Arc<winit::window::Window>) {
     std::thread::spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if cancel.load(Ordering::Relaxed) { return Err("Render cancelled".into()); }
-            let pipelines = pipelines.get_or_init(|| Pipelines::new(&device, &queue));
-            render(&device, &queue, pipelines, &request, &cancel, |fraction| {
+            let pipelines = pipelines.get_or_init(|| {
+                Pipelines::with_progress(&device, &queue, source, |fraction| {
+                    let _ = updates.send(Update::Compiling(fraction));
+                    window.request_redraw();
+                })
+            });
+            let _ = updates.send(Update::Progress(0.0));
+            window.request_redraw();
+            let backend = GpuStill { device: &device, queue: &queue, pipelines, tree, options: &request };
+            render_engine::render_png(&backend, &project, &request.shared(),
+                PngTarget::Directory(Path::new("renders")), &cancel, |fraction| {
                 let update = match request.denoise {
                     Some(backend) if fraction == 1.0 => Update::Denoising(backend),
                     _ => Update::Progress(fraction),
@@ -62,307 +40,617 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, pipelines: Arc<OnceLock<P
     });
 }
 
-pub struct Pipelines {
-    samples: wgpu::RenderPipeline,
-    denoise_samples: OnceLock<wgpu::RenderPipeline>,
-    composite: wgpu::RenderPipeline,
-    camera_layout: wgpu::BindGroupLayout,
-    blue_noise: wgpu::TextureView,
-    noise: OnceLock<noise_sampling::Pipelines>,
-}
-
-impl Pipelines {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let camera_layout = super::hdri::layout(device, true);
-        let samples = sample_pipeline(device, &camera_layout, "fs_export", false);
-        let shader_display = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Export display"), source: wgpu::ShaderSource::Wgsl(super::COMPOSITE_SHADER.into()),
+pub(super) fn spawn_cpu(
+    project: Arc<mengervibes::math_graph::Project>, request: render_engine::Request,
+    threads: Option<usize>,
+    cancel: Arc<AtomicBool>, updates: Sender<Update>, window: Arc<winit::window::Window>,
+) {
+    std::thread::spawn(move || {
+        let result = render_engine::render_png(&CpuDirect { threads, ..Default::default() }, &project, &request,
+            PngTarget::Directory(Path::new("renders")), &cancel, |fraction| {
+            let _ = updates.send(Update::Progress(fraction));
+            window.request_redraw();
         });
-        let composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Export output"), layout: None,
-            vertex: wgpu::VertexState { module: &shader_display, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &shader_display, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::TextureFormat::Rgba8UnormSrgb.into())] }),
-            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview: None, cache: None,
-        });
-        let blue_noise = super::pixel_sampling::blue_noise_view(device, queue);
-        Self { samples, denoise_samples: OnceLock::new(), composite, camera_layout, blue_noise, noise: OnceLock::new() }
-    }
-
-}
-
-pub(super) fn sample_pipeline(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, entry: &'static str, denoise: bool) -> wgpu::RenderPipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Export sample layout"), bind_group_layouts: &[camera_layout], push_constant_ranges: &[],
+        let _ = updates.send(Update::Finished(result));
+        window.request_redraw();
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Export fractal"), source: wgpu::ShaderSource::Wgsl(super::FRACTAL_SHADER.into()),
-    });
-    let target = Some(wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::Rgba16Float,
-        blend: Some(wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE }),
-        write_mask: wgpu::ColorWrites::ALL,
-    });
-    let targets = vec![target; if denoise { 3 } else { 1 }];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Export samples"), layout: Some(&layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), targets: &targets }),
-        primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview: None, cache: None,
-    })
-}
-
-enum Captured {
-    Png(image::RgbaImage),
-    Hdr(denoise::Frame),
-}
-
-fn render_pixels(
-    device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines,
-    request: &Request, cancel: &AtomicBool, tile: u32, progress: impl FnMut(f32),
-) -> Result<image::RgbaImage, String> {
-    let runtime = request.denoise.map(denoise::Runtime::load).transpose()?;
-    match capture_pixels(device, queue, pipelines, request, cancel, tile, progress)? {
-        Captured::Png(image) => Ok(image),
-        Captured::Hdr(frame) => frame.finish(runtime.as_ref().expect("HDR capture uses OIDN"), request.uniforms[51], cancel),
-    }
-}
-
-fn capture_pixels(
-    device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines,
-    request: &Request, cancel: &AtomicBool, tile: u32, mut progress: impl FnMut(f32),
-) -> Result<Captured, String> {
-    if request.width < 64 || request.height < 64 || request.width > 8192 || request.height > 8192 || request.samples == 0 {
-        return Err("Resolution must be 64-8192 pixels and samples must be positive".into());
-    }
-    if cancel.load(Ordering::Relaxed) { return Err("Render cancelled".into()); }
-
-    let alignment = device.limits().min_uniform_buffer_offset_alignment;
-    let stride = (super::CAMERA_UNIFORM_BYTES as u32).div_ceil(alignment) * alignment;
-    let mut batch_bytes = vec![0; (stride * MAX_SAMPLE_BATCH) as usize];
-    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Export settings"), size: batch_bytes.len() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-    });
-    let environment = request.environment.clone().unwrap_or_else(|| super::hdri::upload(device, queue, 1, 1, &[0.0; 3]));
-    let camera_bind = super::hdri::bind(device, &pipelines.camera_layout, &uniform, &environment, &pipelines.blue_noise);
-    let tile_width = tile.min(request.width);
-    let tile_height = tile.min(request.height);
-    let (accum, composite_bind) = super::Renderer::create_accumulation(
-        device, &pipelines.composite, &uniform, tile_width, tile_height,
-    );
-    let accum_view = accum.create_view(&Default::default());
-    let denoise = request.denoise.is_some();
-    let guides = denoise.then(|| denoise::guide_textures(device, accum.size()));
-    let guide_views = guides.as_ref().map(|textures| textures.each_ref().map(|texture| texture.create_view(&Default::default())));
-    let mut attachments = vec![&accum_view];
-    if let Some(views) = &guide_views { attachments.extend(views); }
-    let noise = request.noise.plan(request.samples).map(|plan| {
-        let noise_pipelines = pipelines.noise.get_or_init(|| noise_sampling::Pipelines::new(device, true));
-        let buffers = noise_sampling::Buffers::new(device, noise_pipelines, &accum);
-        let samples = noise_pipelines.sample_pipeline(device, &pipelines.camera_layout, denoise);
-        (plan, noise_pipelines, buffers, samples)
-    });
-    let pipeline = match &noise {
-        Some((_, _, _, samples)) => samples,
-        None if denoise => pipelines.denoise_samples.get_or_init(|| sample_pipeline(device, &pipelines.camera_layout, "fs_export_denoise", true)),
-        None => &pipelines.samples,
-    };
-    let mut sample_attachments = attachments.clone();
-    if let Some((_, _, buffers, _)) = &noise { sample_attachments.insert(1, &buffers.half_view); }
-    let out = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Export tile"),
-        size: wgpu::Extent3d { width: tile_width, height: tile_height, depth_or_array_layers: 1 },
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
-    });
-    let out_view = out.create_view(&Default::default());
-    let pixel_size = if denoise { 8 } else { 4 };
-    let row = (tile_width * pixel_size).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let plane_stride = u64::from(row) * u64::from(tile_height);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Export readback"), size: plane_stride * attachments.len() as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
-    });
-
-    let mut hdr_frame = denoise.then(|| denoise::Frame::new(request.width, request.height)).transpose()?;
-    let mut final_pixels = if denoise { Vec::new() } else { vec![0u8; request.width as usize * request.height as usize * 4] };
-    let tiles_x = request.width.div_ceil(tile);
-    let tiles_y = request.height.div_ceil(tile);
-    let tile_count = tiles_x * tiles_y;
-    let total = u64::from(tile_count) * u64::from(request.samples);
-    let deadline = (!request.time_limit.is_zero()).then(|| Instant::now() + request.time_limit);
-    let mut completed = 0u64;
-    let mut last_progress = Instant::now();
-    let mut watchdog = RenderWatchdog::default();
-    let mut values = request.uniforms;
-    values[3] = request.width as f32 / request.height as f32;
-    values[10] = request.height as f32;
-    values[11] = 0.0;
-    values[super::NOISE_SAMPLING_UNIFORM] = tile_width as f32;
-    for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            let x = tx * tile;
-            let y = ty * tile;
-            let width = tile.min(request.width - x);
-            let height = tile.min(request.height - y);
-            let remaining_pixels = request.width * (request.height - y) - x * height;
-            let tile_deadline = deadline.map(|end| {
-                let now = Instant::now();
-                now + end.saturating_duration_since(now).mul_f64(f64::from(width * height) / f64::from(remaining_pixels))
-            });
-            values[36..40].copy_from_slice(&[x as f32, y as f32, request.width as f32, request.height as f32]);
-            let copy_tile = |encoder: &mut wgpu::CommandEncoder| {
-                if guides.is_none() {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Export conversion"), color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &out_view, resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                        })], depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
-                    });
-                    pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-                    pass.set_pipeline(&pipelines.composite);
-                    pass.set_bind_group(0, &composite_bind, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                let textures: &[&wgpu::Texture] = match &guides {
-                    Some([albedo, normal]) => &[&accum, albedo, normal],
-                    None => &[&out],
-                };
-                for (plane, texture) in textures.iter().enumerate() {
-                    encoder.copy_texture_to_buffer(
-                        texture.as_image_copy(),
-                        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: plane as u64 * plane_stride, bytes_per_row: Some(row), rows_per_image: Some(height) } },
-                        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                    );
-                }
-            };
-            let mut readback = None;
-            let mut sample = 0;
-            // Probe each tile with one sample before batching. Cost can vary sharply
-            // across the image, even when tiles have the same dimensions.
-            let mut batch_limit = 1;
-            while sample < request.samples {
-                if cancel.load(Ordering::Relaxed) { return Err("Render cancelled".into()); }
-                if sample > 0 && tile_deadline.is_some_and(|end| Instant::now() >= end) { break; }
-                let next_check = noise.as_ref().map_or(request.samples, |(plan, _, _, _)| plan.next_check(sample));
-                let batch = batch_limit.min(request.samples - sample).min(next_check - sample);
-                let final_batch = sample + batch == request.samples;
-                let mut encoder = device.create_command_encoder(&Default::default());
-                if sample == 0 {
-                    if let Some((_, _, buffers, _)) = &noise { buffers.reset(&mut encoder); }
-                }
-                for slot in 0..batch {
-                    let index = sample + slot;
-                    values[22] = index as f32;
-                    let offset = (stride * slot) as usize;
-                    for (bytes, value) in batch_bytes[offset..][..super::CAMERA_UNIFORM_BYTES as usize].chunks_exact_mut(4).zip(values) {
-                        bytes.copy_from_slice(&value.to_ne_bytes());
-                    }
-                    let color_attachments: Vec<_> = sample_attachments.iter().map(|view| Some(wgpu::RenderPassColorAttachment {
-                            view, resolve_target: None,
-                            ops: wgpu::Operations { load: if index == 0 { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Store },
-                    })).collect();
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Export sample"), color_attachments: &color_attachments, depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
-                    });
-                    pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &camera_bind, &[stride * slot]);
-                    if let Some((_, _, buffers, _)) = &noise { pass.set_bind_group(1, &buffers.mask_bind, &[]); }
-                    let weight = 1.0 / (index + 1) as f64;
-                    pass.set_blend_constant(wgpu::Color { r: weight, g: weight, b: weight, a: 1.0 });
-                    pass.draw(0..3, 0..1);
-                }
-                let convergence = noise.as_ref().filter(|_| sample + batch == next_check && next_check < request.samples)
-                    .map(|(plan, pipelines, buffers, _)| buffers.check(device, queue, &mut encoder, pipelines, [width, height], *plan, sample + batch));
-                if final_batch { copy_tile(&mut encoder); }
-                queue.write_buffer(&uniform, 0, &batch_bytes[..(stride * batch) as usize]);
-                let started = Instant::now();
-                let submission = queue.submit(Some(encoder.finish()));
-                let convergence = convergence.map(noise_sampling::Readback::new);
-                if final_batch { readback = Some(map_tile(&buffer)); }
-                let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-                let elapsed = started.elapsed();
-                watchdog.observe(elapsed)?;
-                batch_limit = if elapsed < Duration::from_millis(20) {
-                    (batch_limit * 2).min(MAX_SAMPLE_BATCH)
-                } else if elapsed > Duration::from_millis(60) {
-                    (batch_limit / 2).max(1)
-                } else {
-                    batch_limit
-                };
-                if let Some(end) = tile_deadline {
-                    let affordable = end.saturating_duration_since(Instant::now()).as_secs_f64()
-                        / (elapsed.as_secs_f64().max(0.000_001) / f64::from(batch));
-                    batch_limit = batch_limit.min((affordable as u32).max(1));
-                }
-                sample += batch;
-                if completed + u64::from(sample) < total && last_progress.elapsed() >= PROGRESS_INTERVAL {
-                    progress((completed + u64::from(sample)) as f32 / total as f32);
-                    last_progress = Instant::now();
-                }
-                if let Some(check) = convergence {
-                    if check.wait()? == 0 { break; }
-                }
-            }
-            let readback = readback.unwrap_or_else(|| {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                copy_tile(&mut encoder);
-                let submission = queue.submit(Some(encoder.finish()));
-                let readback = map_tile(&buffer);
-                let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-                readback
-            });
-            readback.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-            let mapped = buffer.slice(..).get_mapped_range();
-            if let Some(frame) = &mut hdr_frame {
-                frame.write_tile(&mapped, plane_stride as usize, row as usize, [x, y], [width, height]);
-            } else {
-                for local_y in 0..height as usize {
-                    let dest = ((y as usize + local_y) * request.width as usize + x as usize) * 4;
-                    let source = local_y * row as usize;
-                    let bytes = width as usize * 4;
-                    final_pixels[dest..dest + bytes].copy_from_slice(&mapped[source..source + bytes]);
-                }
-            }
-            drop(mapped);
-            buffer.unmap();
-            completed += u64::from(request.samples);
-        }
-    }
-    if cancel.load(Ordering::Relaxed) { return Err("Render cancelled".into()); }
-    progress(1.0);
-    if let Some(frame) = hdr_frame { return Ok(Captured::Hdr(frame)); }
-    image::RgbaImage::from_raw(request.width, request.height, final_pixels).map(Captured::Png).ok_or_else(|| "Invalid output dimensions".into())
-}
-
-fn map_tile(buffer: &wgpu::Buffer) -> std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = sender.send(result); });
-    receiver
-}
-
-fn render(device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &Pipelines, request: &Request, cancel: &AtomicBool, progress: impl FnMut(f32)) -> Result<PathBuf, String> {
-    let image = render_pixels(device, queue, pipelines, request, cancel, TILE_SIZE, progress)?;
-    if cancel.load(Ordering::Relaxed) { return Err("Render cancelled".into()); }
-    fs::create_dir_all("renders").map_err(|e| e.to_string())?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis();
-    let (path, mut file) = (0..1000).find_map(|n| {
-        let path = PathBuf::from(format!("renders/render_{stamp}_{n}.png"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => Some(Ok((path, file))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-            Err(e) => Some(Err(e.to_string())),
-        }
-    }).ok_or_else(|| "Could not allocate an output name".to_string())??;
-    image::DynamicImage::ImageRgba8(image).write_to(&mut file, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{gpu_render::still::{Captured, RenderWatchdog, capture_pixels, render_pixels}, noise_sampling};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "Compares the preset 1 node evaluator and typed formulas on identical points"]
+    fn benchmark_preset_1_field_dispatch() {
+        use crate::{App, Fractal, OrbitDepths};
+        use render_engine::camera::*;
+        let path = "presets/slot_1.txt";
+        let mut legacy = App::default();
+        assert!(legacy.load_preset(path));
+        assert!(matches!(legacy.fractal, Fractal::Mandelbox));
+        assert!(matches!(legacy.mutation.formula, Some(Fractal::Menger)));
+        assert!(legacy.extra_mutations.is_empty());
+        let depth = legacy.orbit_depths.0[OrbitDepths::index(Fractal::Mandelbox).unwrap()] as i32;
+        let box_settings = legacy.mandelbox_parameters.values();
+        let menger = legacy.mutation.menger_parameters;
+        let weight = (f64::from(legacy.mutation.weight) / (f64::from(legacy.base_weight) + f64::from(legacy.mutation.weight))) as f32;
+        let rotation = [2, 1, 0].map(|axis| {
+            let angle = menger.rotation[axis] * (-std::f32::consts::PI / 180.0);
+            (angle.cos(), angle.sin())
+        });
+        let direct = |point: [f64; 3]| {
+            let point = point.map(|v| v as f32);
+            let a = mengervibes::math_graph::mandelbox_fp32(point, depth, box_settings);
+            let mut grid = point;
+            let [x, y, z] = point.map(|v| v.abs() - 1.0);
+            let mut b = [x, y, z].into_iter().map(|v| v.max(0.0)).fold(0.0_f32, f32::hypot) + x.max(y.max(z)).min(0.0);
+            let mut cell = 2.0_f32;
+            for _ in 0..menger.depth {
+                let radius = cell * menger.tunnel_width / 6.0;
+                if b >= radius { break; }
+                let [x, y, z] = grid.map(|v| {
+                    let shifted = v / cell + 0.5;
+                    cell * (shifted - shifted.floor() - 0.5).abs() - radius
+                });
+                b = b.max(-x.max(y).min(x.max(z).min(y.max(z))));
+                for ((i, j), (c, s)) in [(0, 1), (2, 0), (1, 2)].into_iter().zip(rotation) {
+                    let (x, y) = (grid[i], grid[j]);
+                    grid[i] = x * c - y * s;
+                    grid[j] = x * s + y * c;
+                }
+                cell /= 3.0;
+            }
+            f64::from(a * (1.0 - weight) + b * weight)
+        };
+        let mut app = App::default();
+        let mut workspace = std::mem::take(&mut app.graph_workspace);
+        workspace.load_for_render(&mut app, path.into()).unwrap();
+        let project = workspace.snapshot().unwrap();
+        let mut request = app.still_request([1280, 512], 1).shared();
+        request.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 1.0;
+        render_engine::cpu::profile_primary_rays(&project, &request, |points, sampler| {
+            assert!(sampler.uses_native_field(), "Preset 1 should use the prepared FP32 field");
+            let start = Instant::now();
+            let distances: Vec<_> = points.iter().map(|&point| std::hint::black_box(direct(std::hint::black_box(point)))).collect();
+            let native = start.elapsed();
+            let start = Instant::now();
+            let interpreted: Vec<_> = points.iter().map(|&point| std::hint::black_box(sampler.sample_interpreted(std::hint::black_box(point)).unwrap())).collect();
+            let graph = start.elapsed();
+            let start = Instant::now();
+            for (&point, &expected) in points.iter().zip(&interpreted) {
+                assert_eq!(sampler.sample(std::hint::black_box(point)).unwrap(), expected);
+            }
+            let optimized = start.elapsed();
+            let mut max_error = 0.0_f64;
+            let mut different = 0;
+            for (expected, actual) in interpreted.into_iter().zip(distances) {
+                max_error = max_error.max((expected - actual).abs());
+                different += usize::from(expected != actual);
+            }
+            println!("{} points: graph {:.3} ms, direct {:.3} ms, {:.1}x, {different} differing distances, max error {max_error:.9e}", points.len(), graph.as_secs_f64() * 1000.0, native.as_secs_f64() * 1000.0, graph.as_secs_f64() / native.as_secs_f64());
+            println!("Prepared render field including equality checks: {:.3} ms, {:.1}x vs graph", optimized.as_secs_f64() * 1e3, graph.as_secs_f64() / optimized.as_secs_f64());
+            assert!(max_error < 1e-7, "Distances must match at FP32 precision");
+        }).unwrap();
+        request.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 0.0;
+        render_engine::cpu::profile_primary_rays(&project, &request, |points, sampler| {
+            assert!(sampler.uses_native_field(), "The default CPU precision should also use the prepared field");
+            for &point in points {
+                assert_eq!(sampler.sample(point).unwrap(), sampler.sample_interpreted(point).unwrap());
+            }
+            println!("FP64 parity verified on {} points", points.len());
+        }).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Profiles the local preset 1"]
+    fn profile_preset_1_cpu_primary_rays() {
+        use mengervibes::render_engine::camera::*;
+        let mut app = crate::App::default();
+        let mut workspace = std::mem::take(&mut app.graph_workspace);
+        workspace.load_for_render(&mut app, "presets/slot_1.txt".into()).unwrap();
+        let project = workspace.snapshot().unwrap();
+        let mut request = app.still_request([1280, 512], 1).shared();
+        request.uniforms[PATH_UNIFORM_OFFSET] = 0.0;
+        request.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 1.0;
+        request.uniforms[PIXEL_SAMPLING_UNIFORM] = 0.0;
+        for quality in [request.uniforms[18], 1.0] {
+            request.uniforms[18] = quality;
+            for refined in [1.0, 0.0] {
+                request.uniforms[23] = refined;
+                println!("Quality {quality}, refined {refined}");
+                render_engine::cpu::profile_primary_rays(&project, &request, |_, _| {}).unwrap();
+            }
+        }
+        let recipe = crate::graph_render::Recipe::compile(&project, project.render_tree().unwrap()).unwrap();
+        let loop_header = "for (var i = 0; i < step_budget; i++) {";
+        let exit = "(*guide).valid = select(1.0, 0.0, exhausted);";
+        assert_eq!(recipe.source.matches(loop_header).count(), 1);
+        assert_eq!(recipe.source.matches(exit).count(), 1);
+        let source = recipe.source.replace(loop_header, &format!("var steps = 0u; {loop_header} steps += 1u;"))
+            .replace(exit, &format!("{exit} if (camera.filtering.w > 0.5) {{ return vec4<f32>(f32(steps), f32(select(0u, 1u, signed_field)), f32(select(0u, 1u, hit)), 1.0); }}"));
+        let mut gpu = app.still_request([1280, 512], 1);
+        gpu.uniforms[PATH_UNIFORM_OFFSET] = 0.0;
+        gpu.uniforms[PIXEL_SAMPLING_UNIFORM] = 0.0;
+        gpu.uniforms[SCENE_OPTIONS_UNIFORM + 1] = 0.0;
+        gpu.uniforms[9] = crate::graph_render::GRAPH_ID;
+        gpu.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
+        gpu.denoise = Some(denoise::Backend::Cpu);
+        gpu.noise = noise_sampling::Settings::new(0.01);
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("GPU adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+        let pipelines = Pipelines::with_progress(&device, &queue, source.into(), |_| {});
+        let Captured::Hdr(frame) = capture_pixels(&device, &queue, &pipelines, &gpu, &AtomicBool::new(false), 128, |_| {}).unwrap() else {
+            panic!("Expected linear diagnostic output");
+        };
+        let mut counts = Vec::new();
+        let mut hits = 0;
+        for y in (4..gpu.height).step_by(8) {
+            for x in (4..gpu.width).step_by(8) {
+                let [steps, signed_check, hit] = frame.color_pixels()[(y * gpu.width + x) as usize];
+                assert!(steps >= 1.0 && (0.0..=1.0).contains(&signed_check) && (0.0..=1.0).contains(&hit));
+                counts.push((steps + signed_check) as usize);
+                hits += hit as usize;
+            }
+        }
+        counts.sort_unstable();
+        let rays = counts.len();
+        println!("GPU quality {} refined: {rays} primary rays, {hits} hits, mean {:.2}, median {}, p95 {}, max {} field calls",
+            gpu.uniforms[18], counts.iter().sum::<usize>() as f64 / rays as f64, counts[rays / 2], counts[rays * 95 / 100], counts[rays - 1]);
+    }
+
+    #[test]
+    #[ignore = "Local CPU/GPU benchmark with preset 1 and a graphics adapter"]
+    fn benchmark_preset_1_cpu_gpu_and_navigation() {
+        use mengervibes::render_engine::{ViewportEvent, ViewportMode, ViewportRenderer, ViewportRequest, camera::*};
+
+        let mut app = crate::App::default();
+        let mut workspace = std::mem::take(&mut app.graph_workspace);
+        workspace.load_for_render(&mut app, "presets/slot_1.txt".into()).unwrap();
+        let project = workspace.snapshot().unwrap();
+        let tree = project.render_tree().unwrap();
+        let recipe = crate::graph_render::Recipe::compile(&project, tree).unwrap();
+        let mut request = app.still_request([1280, 512], 1);
+        assert!(request.environment.is_some(), "Preset 1 HDRI is required");
+        request.denoise = None;
+        request.noise = noise_sampling::Settings::new(0.01);
+        request.uniforms[PATH_UNIFORM_OFFSET] = 0.0;
+        request.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 1.0;
+        request.uniforms[9] = crate::graph_render::GRAPH_ID;
+        request.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
+        let cancel = AtomicBool::new(false);
+        let shared = request.shared();
+        let cpu = CpuDirect::default();
+        let mut default_precision = shared.clone();
+        default_precision.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 0.0;
+        let start = Instant::now();
+        let image = render_engine::StillRenderer::render(&cpu, &project, tree, &default_precision, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(image.dimensions(), (1280, 512));
+        println!("CPU still FP64 1280 x 512, 1 sample: {:.3} s", start.elapsed().as_secs_f64());
+        let start = Instant::now();
+        let image = render_engine::StillRenderer::render(&cpu, &project, tree, &shared, &cancel, &mut |_| {}).unwrap();
+        let cpu_time = start.elapsed().as_secs_f64();
+        assert_eq!(image.dimensions(), (1280, 512));
+        println!("CPU still 1280 x 512, 1 sample: {cpu_time:.3} s");
+
+        let mut navigation = ViewportRequest { project, image: shared, projection: [0.0, 0.0, 1.0, 0.0], mode: ViewportMode::Navigation };
+        navigation.image.uniforms[18] = app.quality;
+        let start = Instant::now();
+        let mut frames = 0;
+        for _ in 0..8 {
+            navigation.image.uniforms[4] += 0.0125;
+            cpu.render_viewport(&navigation, &cancel, &mut |event| {
+                if let ViewportEvent::Frame(frame) = event {
+                    frames += 1;
+                    println!("CPU navigation frame {frames}: {} x {}, {:.3} s cumulative", frame.image.width(), frame.image.height(), start.elapsed().as_secs_f64());
+                }
+            }).unwrap();
+        }
+        assert_eq!(frames, 8);
+        println!("CPU navigation throughput: {:.2} fps", f64::from(frames) / start.elapsed().as_secs_f64());
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("GPU adapter");
+        println!("GPU adapter: {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+        let pipelines = Pipelines::with_progress(&device, &queue, recipe.source, |_| {});
+        let _ = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let image = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
+            let gpu_time = start.elapsed().as_secs_f64();
+            assert_eq!(image.dimensions(), (1280, 512));
+            println!("GPU still 1280 x 512, 1 sample: {gpu_time:.3} s, CPU/GPU: {:.1}x", cpu_time / gpu_time);
+        }
+    }
+
+    #[test]
+    #[ignore = "Measures primary-ray depth on the current GPU using preset 1"]
+    fn compare_preset_1_cpu_gpu_depth() {
+        use mengervibes::render_engine::camera::*;
+
+        let mut app = crate::App::default();
+        app.load_benchmark_preset("presets/slot_1.mvpreset");
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+        assert_eq!(app.preset_status, "Preset loaded");
+        let project = app.graph_workspace.snapshot().unwrap();
+        let tree = project.render_tree().unwrap();
+        let recipe = crate::graph_render::Recipe::compile(&project, tree).unwrap();
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        println!("Adapter: {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Preset depth comparison"),
+            size: crate::CAMERA_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let prepared = crate::graph_render::CompileOnDevice {
+            device: device.clone(), queue: queue.clone(), format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            layout: crate::hdri::layout(&device, false), camera: camera.clone(),
+            background: crate::hdri::from_rgb(1, 1, &[0.0; 3]),
+            blue_noise: crate::pixel_sampling::blue_noise_view(&device, &queue),
+        }.prepare(recipe, || {}).unwrap();
+        let mut uniforms = app.camera_uniforms([1280.0, 720.0], Some(0), [0.0; 4], false);
+        uniforms[9] = crate::graph_render::GRAPH_ID;
+        uniforms[SCENE_OPTIONS_UNIFORM + 3] = 1.0;
+        uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&prepared.recipe.parameters);
+        let mut fp64 = uniforms;
+        fp64[SCENE_OPTIONS_UNIFORM + 3] = 0.0;
+        let mut mismatches = [0; 2];
+        let mut depth_errors = [Vec::new(), Vec::new()];
+        let mut probes = Vec::new();
+        const GRID: [u32; 2] = [16, 9];
+        const OFFSETS: [[f32; 2]; 4] = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+        for y in 0..GRID[1] {
+            for x in 0..GRID[0] {
+                for [dx, dy] in OFFSETS {
+                    let uv = [
+                        2.0 * (x as f32 + dx) / GRID[0] as f32 - 1.0,
+                        1.0 - 2.0 * (y as f32 + dy) / GRID[1] as f32,
+                    ];
+                    let gpu = crate::GpuViewport::pick_focus(
+                        &device, &queue, &camera, &prepared.focus, &prepared.focus_bind, uniforms, uv,
+                    );
+                    for (index, settings) in [&uniforms, &fp64].into_iter().enumerate() {
+                        let cpu = render_engine::cpu::focus(&project, settings, uv);
+                        match (cpu, gpu) {
+                            (Some(a), Some(b)) => {
+                                depth_errors[index].push((a - b).abs());
+                                if index == 0 {
+                                    probes.push((uv, a, b));
+                                }
+                            }
+                            (None, None) => {}
+                            _ => mismatches[index] += 1,
+                        }
+                    }
+                }
+            }
+        }
+        for (index, errors) in depth_errors.iter_mut().enumerate() {
+            assert!(!errors.is_empty(), "No matching surface hits");
+            errors.sort_by(f32::total_cmp);
+            let p95 = errors[(errors.len() - 1) * 95 / 100];
+            let max = errors.last().unwrap();
+            println!("CPU {} vs GPU: {} both hit, {} disagreed on hit, abs depth p95 {p95:.6}, max {max:.6}",
+                ["FP32", "FP64"][index], errors.len(), mismatches[index]);
+        }
+        use mengervibes::math_graph::{Precision, cpu::DistanceField, lower};
+        let field = DistanceField::prepare(lower(project.trees(), tree, Precision::Fp32).unwrap(), 16_384).unwrap();
+        let mut sampler = field.sampler();
+        let shader_source = prepared.recipe.source.replace(
+            "    return trace(camera.render_region.xy, vec2<f32>(0.0), true,",
+            "    if camera.render_region.w > 0.0 {
+        let p = camera.render_region.xyz;
+        return 1.0 + select(distance_estimate(p, 11.0), distance_at_level(p, 11.0), camera.render_region.w > 1.5);
+    }
+    return trace(camera.render_region.xy, vec2<f32>(0.0), true,",
+        );
+        assert_ne!(shader_source.as_str(), prepared.recipe.source.as_ref());
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Preset 1 point probes"), source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+        });
+        let environment = crate::hdri::from_rgb(1, 1, &[0.0; 3]);
+        let blue_noise = crate::pixel_sampling::blue_noise_view(&device, &queue);
+        let (probe_pipeline, probe_bind) = crate::GpuViewport::create_focus_pipeline(
+            &device, &queue, &shader, &camera, &environment, &blue_noise,
+        );
+        probes.sort_by(|a, b| (b.1 - b.2).abs().total_cmp(&(a.1 - a.2).abs()));
+        let camera_position = [uniforms[0], uniforms[1], uniforms[2]].map(f64::from);
+        let mut max_errors = [0.0_f64; 4];
+        for (uv, cpu_depth, gpu_depth) in probes.into_iter().take(12) {
+            for depth in [0.0, gpu_depth.min(cpu_depth) * 0.5, cpu_depth, gpu_depth] {
+                let [x, y, z] = world_point_at_depth(&uniforms, uv, depth);
+                let point = [x, y, z].map(f64::from);
+                let cpu = sampler.sample(point).unwrap();
+                let detail = sampler.detail_at(point, camera_position, false);
+                let cpu_adaptive = sampler.sample_with_detail(point, detail).unwrap();
+                let interpreted = sampler.sample_interpreted(point).unwrap();
+                let gpu_at_level = |mode| {
+                    let mut settings = uniforms;
+                    settings[38] = z;
+                    settings[39] = mode;
+                    f64::from(crate::GpuViewport::pick_focus(
+                        &device, &queue, &camera, &probe_pipeline, &probe_bind, settings, [x, y],
+                    ).unwrap()) - 1.0
+                };
+                let gpu = gpu_at_level(1.0);
+                let fixed = gpu_at_level(2.0);
+                for (max_error, error) in max_errors.iter_mut().zip([
+                    (cpu - gpu).abs(), (cpu - fixed).abs(), (cpu - interpreted).abs(),
+                    (cpu_adaptive - gpu).abs(),
+                ]) {
+                    *max_error = max_error.max(error);
+                }
+                if depth == cpu_depth || depth == gpu_depth {
+                    println!("UV {uv:?}, depth {depth:.6}: CPU adaptive {cpu_adaptive:.8}, GPU adaptive {gpu:.8}");
+                }
+            }
+        }
+        println!("Point SDF max absolute error: base CPU vs GPU adaptive {:.8}, vs GPU fixed {:.8}, vs CPU interpreter {:.8}; adaptive CPU vs adaptive GPU {:.8}",
+            max_errors[0], max_errors[1], max_errors[2], max_errors[3]);
+        let mut request = app.still_request([128, 72], 4);
+        request.denoise = None;
+        request.noise.enabled = false;
+        request.time_limit = Duration::ZERO;
+        request.uniforms[9] = crate::graph_render::GRAPH_ID;
+        request.uniforms[PATH_UNIFORM_OFFSET] = 1.0;
+        request.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 1.0;
+        request.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&prepared.recipe.parameters);
+        let cancel = AtomicBool::new(false);
+        let cpu = render_engine::cpu::render(&project, tree, &request.shared(), None, &cancel, |_| {}).unwrap();
+        let pipelines = Pipelines::with_progress(&device, &queue, prepared.recipe.source, |_| {});
+        let gpu = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
+        let mean_rgb_error = cpu.pixels().zip(gpu.pixels())
+            .flat_map(|(a, b)| (0..3).map(move |channel| u64::from(a[channel].abs_diff(b[channel]))))
+            .sum::<u64>() as f64 / (f64::from(request.width) * f64::from(request.height) * 3.0);
+        println!("Path traced, 128×72, 4 spp: mean RGB error {mean_rgb_error:.2}/255");
+    }
+
+    #[test]
+    fn node_distance_field_drives_viewport_focus_and_png_with_live_parameters() {
+        use mengervibes::math_graph::{Edit, Project, ProjectSession};
+        let tree = crate::graph_workspace::demo_tree();
+        let id = tree.id;
+        let mut project = ProjectSession::new(Project::new("Sphere"));
+        project.transact(0, [Edit::PutTree(tree.clone()), Edit::SelectRenderTree(Some(id))]).unwrap();
+        let mut recipe = crate::graph_render::Recipe::compile(project.project(), id).unwrap();
+        let original = project.project().clone();
+
+        let mut edited = tree;
+        edited.parameters[0].default = serde_json::json!(1.0);
+        project.transact(1, [Edit::PutTree(edited.clone())]).unwrap();
+        let larger = crate::graph_render::Recipe::compile(project.project(), id).unwrap();
+        assert_eq!(recipe.source, larger.source);
+        assert_ne!(recipe.parameters, larger.parameters);
+        assert!(!original.has_same_render_graph(project.project()));
+        assert!(original.has_same_render_structure(project.project()));
+        assert_eq!(recipe.refresh_parameters(project.project()), Some(true));
+        assert_eq!(recipe.parameters, larger.parameters);
+        recipe.refresh_parameters(&original).unwrap();
+        let mut contract = edited.contract.clone();
+        if let mengervibes::math_graph::OutputContract::DistanceField { signed, .. } = &mut contract {
+            *signed = !*signed;
+        }
+        edited.contract = contract;
+        project.transact(2, [Edit::PutTree(edited)]).unwrap();
+        assert!(!original.has_same_render_structure(project.project()));
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("No GPU adapter; node distance-field render skipped");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Graph test camera"), size: crate::CAMERA_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let hardware = crate::graph_render::CompileOnDevice {
+            device: device.clone(), queue: queue.clone(), format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            layout: crate::hdri::layout(&device, false), camera: camera.clone(),
+            background: crate::hdri::from_rgb(1, 1, &[0.0; 3]),
+            blue_noise: crate::pixel_sampling::blue_noise_view(&device, &queue),
+        };
+        let mut shader_stages = 0;
+        let prepared = hardware.prepare(recipe, || shader_stages += 1).unwrap();
+        assert_eq!(shader_stages, 4);
+        let mut app = crate::App::default();
+        app.camera.position = [0.0, 0.0, 3.2];
+        app.camera.yaw = 0.0;
+        app.camera.pitch = 0.0;
+        app.camera.roll = 0.0;
+        let mut uniforms = app.camera_uniforms([64.0; 2], Some(0), [0.0; 4], true);
+        uniforms[9] = crate::graph_render::GRAPH_ID;
+        uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&prepared.recipe.parameters);
+        let mut request = Request { width: 64, height: 64, samples: 1, time_limit: Duration::ZERO,
+            denoise: None, uniforms, environment: None, noise: noise_sampling::Settings::new(0.01) };
+        let focus = |uniforms| crate::GpuViewport::pick_focus(
+            &device, &queue, &camera, &prepared.focus, &prepared.focus_bind, uniforms, [0.0; 2],
+        ).unwrap();
+        assert!((focus(request.uniforms) - 2.45).abs() < 0.004);
+        let mut baseline = ProjectSession::new(Project::new("CPU comparison"));
+        let sphere = crate::graph_workspace::demo_tree();
+        let baseline_id = sphere.id;
+        baseline.transact(0, [Edit::PutTree(sphere), Edit::SelectRenderTree(Some(baseline_id))]).unwrap();
+        let cpu_request = request.shared();
+        let cpu_focus = |uv| render_engine::cpu::focus(baseline.project(), &cpu_request.uniforms, uv);
+        assert!((cpu_focus([0.0; 2]).unwrap() - focus(request.uniforms)).abs() < 0.004);
+        assert!(cpu_focus([1.0; 2]).is_none());
+        let cpu_image = render_engine::cpu::render(baseline.project(), baseline_id, &cpu_request, Some(1), &AtomicBool::new(false), |_| {}).unwrap();
+        let cpu_auto = render_engine::cpu::render(baseline.project(), baseline_id, &cpu_request, None, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(cpu_image, cpu_auto);
+        assert_ne!(cpu_image.get_pixel(0, 0), cpu_image.get_pixel(32, 32));
+        assert!(render_engine::cpu::render(baseline.project(), baseline_id, &cpu_request, Some(1), &AtomicBool::new(true), |_| {}).is_err());
+        let cancel = AtomicBool::new(false);
+        assert!(prepared.export.get().is_none());
+        let mut compilation = Vec::new();
+        let pipelines = prepared.export.get_or_init(|| {
+            Pipelines::with_progress(&device, &queue, prepared.recipe.source.clone(), |fraction| compilation.push(fraction))
+        });
+        assert_eq!(compilation, [0.5, 1.0]);
+        let image = render_pixels(&device, &queue, pipelines, &request, &cancel, 64, |_| {}).unwrap();
+        assert_ne!(image.get_pixel(32, 32), image.get_pixel(0, 0));
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("gpu.png");
+        let backend = GpuStill { device: &device, queue: &queue, pipelines, tree: id, options: &request };
+        render_engine::render_png(&backend, project.project(), &request.shared(), PngTarget::File(&path), &cancel, |_| {}).unwrap();
+        assert_eq!(image::open(path).unwrap().into_rgba8(), image);
+        request.uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&larger.parameters);
+        assert!((focus(request.uniforms) - 2.2).abs() < 0.004);
+        assert_ne!(image, render_pixels(&device, &queue, pipelines, &request, &cancel, 64, |_| {}).unwrap());
+    }
+
+    #[test]
+    fn compare_menger_node_and_builtin_renders() {
+        use mengervibes::math_graph::{Edit, Project, ProjectSession, menger_study};
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("No GPU adapter; Menger render comparison skipped");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+        let mut app = crate::App::default();
+        app.lighting.path_traced = false;
+        let trees = menger_study(5, 1.0, [0.0; 3]);
+        let id = trees[0].id;
+        let mut session = ProjectSession::new(Project::new("Menger comparison"));
+        session.transact(0, trees.into_iter().map(Edit::PutTree)).unwrap();
+        let recipe = crate::graph_render::Recipe::compile(session.project(), id).unwrap();
+        let built_in = Pipelines::new(&device, &queue);
+        let nodes = Pipelines::with_source(&device, &queue, recipe.source.clone());
+        let cancel = AtomicBool::new(false);
+        let render = |mixed, use_nodes, settings: &mut crate::App| {
+            settings.mutation.formula = if mixed { Some(crate::Fractal::Mandelbox) } else { None };
+            settings.mutation.weight = 0.65;
+            let mut uniforms = settings.camera_uniforms([64.0; 2], None, [0.0; 4], true);
+            if use_nodes {
+                uniforms[9] = crate::graph_render::GRAPH_ID;
+                uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
+            }
+            let request = Request { width: 64, height: 64, samples: 1, time_limit: Duration::ZERO,
+                denoise: None, uniforms, environment: None, noise: noise_sampling::Settings::new(0.01) };
+            let pipelines = if use_nodes { &nodes } else { &built_in };
+            let start = Instant::now();
+            let image = render_pixels(&device, &queue, pipelines, &request, &cancel, 64, |_| {}).unwrap();
+            (image, start.elapsed().as_secs_f64() * 1000.0)
+        };
+        // Warm both GPU pipelines before timing the render and readback.
+        render(false, false, &mut app);
+        render(false, true, &mut app);
+        for mixed in [false, true] {
+            let (legacy, legacy_ms) = render(mixed, false, &mut app);
+            let (graph, graph_ms) = render(mixed, true, &mut app);
+            assert!(legacy.pixels().any(|pixel| pixel != legacy.get_pixel(0, 0)));
+            let difference = legacy.as_raw().iter().zip(graph.as_raw())
+                .map(|(&a, &b)| u64::from(a.abs_diff(b))).sum::<u64>();
+            let mean = difference as f64 / legacy.as_raw().len() as f64;
+            println!("{}; Mandelbox {mixed}: built-in {legacy_ms:.2} ms, nodes {graph_ms:.2} ms, mean pixel error {mean:.3}",
+                adapter.get_info().name);
+            assert!(mean < 2.0, "Mandelbox {mixed}: mean pixel error {mean}");
+        }
+        compare_menger_viewport(&device, &queue, &recipe, &mut app);
+
+        app.mutation.formula = None;
+        app.material = crate::DIFFUSE_GRAY_MATERIAL;
+        app.lighting.shadows = false;
+        let mut uniforms = app.camera_uniforms([64.0; 2], None, [0.0; 4], true);
+        uniforms[9] = crate::graph_render::GRAPH_ID;
+        uniforms[crate::SCENE_OPTIONS_UNIFORM + 3] = 1.0;
+        uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
+        let request = Request {
+            width: 64, height: 64, samples: 1, time_limit: Duration::ZERO, denoise: None,
+            uniforms, environment: None, noise: noise_sampling::Settings::new(0.01),
+        };
+        let gpu = render_pixels(&device, &queue, &nodes, &request, &cancel, 64, |_| {}).unwrap();
+        let cpu = render_engine::cpu::render(session.project(), id, &request.shared(), None, &cancel, |_| {}).unwrap();
+        let error: u32 = gpu.pixels().zip(cpu.pixels()).map(|(gpu, cpu)| {
+            (0..3).map(|channel| u32::from(gpu[channel].abs_diff(cpu[channel]))).sum::<u32>()
+        }).sum();
+        let mean = f64::from(error) / f64::from(request.width * request.height * 3);
+        println!("CPU/GPU diffuse Menger mean RGB error: {mean:.3} / 255");
+        assert!(mean < 2.0, "CPU/GPU diffuse Menger mean RGB error {mean:.3}");
+    }
+
+    fn compare_menger_viewport(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        recipe: &crate::graph_render::Recipe,
+        app: &mut crate::App,
+    ) {
+        let [width, height] = [320, 180];
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let layout = crate::hdri::layout(device, false);
+        let pipelines = [crate::FRACTAL_SHADER, &recipe.source].map(|source| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Menger viewport comparison"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            crate::GpuViewport::create_viewport_pipelines(device, &shader, &layout, format, || {}).0
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: crate::CAMERA_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let environment = crate::hdri::from_rgb(1, 1, &[0.0; 3]);
+        let noise = crate::pixel_sampling::blue_noise_view(device, queue);
+        let bind = crate::hdri::bind(device, queue, &layout, &camera, &environment, &noise);
+        let frame = |index: usize, app: &crate::App| {
+            let mut uniforms = app.camera_uniforms([width as f32, height as f32], None, [0.0; 4], false);
+            if index == 1 {
+                uniforms[9] = crate::graph_render::GRAPH_ID;
+                uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
+            }
+            let bytes: Vec<u8> = uniforms.iter().flat_map(|value| value.to_le_bytes()).collect();
+            queue.write_buffer(&camera, 0, &bytes);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+                });
+                pass.set_pipeline(&pipelines[index]);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let start = Instant::now();
+            let submission = queue.submit([encoder.finish()]);
+            let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        let yaw = app.camera.yaw;
+        for mixed in [false, true] {
+            app.mutation.formula = mixed.then_some(crate::Fractal::Mandelbox);
+            let mut times = [0.0; 2];
+            for (index, time) in times.iter_mut().enumerate() {
+                frame(index, app);
+                for angle in [-0.08, 0.0, 0.08] {
+                    app.camera.yaw = yaw + angle;
+                    *time += frame(index, app) / 3.0;
+                }
+                app.camera.yaw = yaw;
+            }
+            println!("Offscreen viewport {width}×{height}; Mandelbox {mixed}: built-in {:.2} ms, nodes {:.2} ms",
+                times[0], times[1]);
+        }
+    }
 
     #[test]
     #[ignore = "GPU render comparison of HDRI sampling convergence"]
@@ -387,9 +675,9 @@ mod tests {
                 rgb[start..start + 3].copy_from_slice(&[36.0, 28.0, 20.0]);
             }
         }
-        let fallback = crate::hdri::upload(&device, &queue, 1, 1, &[0.0; 3]);
-        let hdri = crate::hdri::upload(&device, &queue, width, height, &rgb);
-        app.hdri = Some(crate::hdri::Panorama { path: "synthetic.hdr".into(), texture: hdri.clone() });
+        let fallback = crate::hdri::from_rgb(1, 1, &[0.0; 3]);
+        let hdri = crate::hdri::from_rgb(width, height, &rgb);
+        app.hdri = Some(crate::hdri::Panorama { path: "synthetic.hdr".into(), texture: hdri.clone(), embedded: false, bytes: std::sync::Arc::from([]) });
         let bsdf = hdri.without_importance(&fallback);
         let cancel = AtomicBool::new(false);
         let mut request = Request {
@@ -528,9 +816,20 @@ mod tests {
         let [albedo, normal] = hdr.guides();
         assert!(albedo.iter().any(|rgb| rgb[0] > 0.0));
         assert!(normal.iter().any(|rgb| rgb.iter().any(|channel| *channel < -0.01)));
-        let linear_export = hdr.into_png(request.uniforms[51]).unwrap();
+        let linear_export = hdr.into_png(request.uniforms[51], &request.uniforms).unwrap();
         let conversion_error = linear_export.as_raw().iter().zip(tiled.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(conversion_error <= 2, "HDR display conversion mismatch: {conversion_error}");
+        request.uniforms[crate::SCENE_OPTIONS_UNIFORM + 2] = 2.0;
+        request.uniforms[crate::SCENE_COLOR_UNIFORM + 3] = 0.2;
+        let Captured::Hdr(hdr) = capture_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap()
+            else { panic!("Expected HDR samples for color management"); };
+        let cpu_grade = hdr.into_png(request.uniforms[51], &request.uniforms).unwrap();
+        request.denoise = None;
+        let gpu_grade = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
+        assert_ne!(tiled, gpu_grade);
+        assert!(cpu_grade.as_raw().iter().zip(gpu_grade.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 2));
+        request.uniforms[crate::SCENE_OPTIONS_UNIFORM + 2] = 0.0;
+        request.uniforms[crate::SCENE_COLOR_UNIFORM + 3] = 0.0;
         for backend in [denoise::Backend::Cpu, denoise::Backend::Gpu].into_iter().filter(|backend| backend.available()) {
             request.denoise = Some(backend);
             let filtered = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
@@ -552,6 +851,12 @@ mod tests {
         request.uniforms[42] = 0.0;
         let pinhole = render_pixels(&device, &queue, &pipelines, &request, &cancel, 256, |_| {}).unwrap();
         assert_ne!(whole, pinhole, "aperture should change the rendered image");
+        request.uniforms[crate::SCENE_OPTIONS_UNIFORM + 1] = 1.0;
+        let transparent = render_pixels(&device, &queue, &pipelines, &request, &cancel, 256, |_| {}).unwrap();
+        assert!(transparent.pixels().any(|pixel| pixel[3] == 0));
+        assert!(transparent.pixels().any(|pixel| pixel[3] == 255));
+        assert!(transparent.pixels().any(|pixel| (1..255).contains(&pixel[3])));
+        request.uniforms[crate::SCENE_OPTIONS_UNIFORM + 1] = 0.0;
         request.uniforms[51] = 0.7;
         let flat = render_pixels(&device, &queue, &pipelines, &request, &cancel, 256, |_| {}).unwrap();
         assert_ne!(pinhole, flat, "contrast should also work without DOF");
@@ -562,7 +867,16 @@ mod tests {
         let mut pearl = crate::App::default();
         let mut legacy_material = pearl.preset_values();
         legacy_material[11] = 1.0; // Pearl in legacy presets.
-        pearl.restore_scene(&legacy_material[..crate::PRESET_SURFACE_FIELDS]);
+        let directory = tempfile::tempdir().unwrap();
+        let preset_path = directory.path().join("slot_1.txt");
+        let legacy_text = legacy_material[..crate::PRESET_SURFACE_FIELDS]
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&preset_path, legacy_text).unwrap();
+        pearl.load_preset(&preset_path);
+        assert_eq!(pearl.preset_status, "Preset loaded");
         assert_eq!(pearl.material, crate::STANDARD_MATERIAL);
         assert_eq!(pearl.lighting.color, [0.55, 0.61, 0.69]);
         let pearl_uniforms = pearl.camera_uniforms([130.0, 130.0], None, [0.0; 4], true);
@@ -689,7 +1003,7 @@ mod tests {
         let hdri_path = std::env::temp_dir().join(format!("mengervibes-test-{}.hdr", std::process::id()));
         image::codecs::hdr::HdrEncoder::new(std::fs::File::create(&hdri_path).unwrap())
             .encode(&[image::Rgb([0.125, 2.0, 0.25]); 8], 4, 2).unwrap();
-        let panorama = crate::hdri::Panorama::load(&device, &queue, &hdri_path);
+        let panorama = crate::hdri::Panorama::load(&hdri_path);
         std::fs::remove_file(hdri_path).unwrap();
         request.environment = Some(panorama.unwrap().texture);
         let hdri = render_pixels(&device, &queue, &pipelines, &request, &cancel, 256, |_| {}).unwrap();
@@ -705,7 +1019,7 @@ mod tests {
         assert!(ambient_hdri.pixels().zip(occluded_hdri.pixels()).any(|(unoccluded, occluded)|
             unoccluded[1] > occluded[1].saturating_add(5)));
         let stripes = (0..32).flat_map(|i| if i % 8 < 4 { [1.0, 0.02, 0.02] } else { [0.02, 0.02, 1.0] }).collect::<Vec<_>>();
-        request.environment = Some(crate::hdri::upload(&device, &queue, 8, 4, &stripes));
+        request.environment = Some(crate::hdri::from_rgb(8, 4, &stripes));
         let rotated = render_pixels(&device, &queue, &pipelines, &request, &cancel, 256, |_| {}).unwrap();
         request.uniforms[path + 2] = std::f32::consts::PI;
         let opposite = render_pixels(&device, &queue, &pipelines, &request, &cancel, 256, |_| {}).unwrap();

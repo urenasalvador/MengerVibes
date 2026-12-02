@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::sync::{OnceLock, mpsc};
 use wgpu::*;
 
@@ -30,7 +32,7 @@ impl ActiveTiles {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Settings {
     pub enabled: bool,
     pub threshold: f32,
@@ -72,12 +74,18 @@ pub(super) struct Pipelines {
     check: ComputePipeline,
     samples: [OnceLock<RenderPipeline>; 2],
     export: bool,
+    source: std::sync::Arc<str>,
 }
 
 impl Pipelines {
     pub fn ready(&self, denoise: bool) -> bool { self.samples[usize::from(denoise)].get().is_some() }
 
+    #[cfg(test)]
     pub fn new(device: &Device, export: bool) -> Self {
+        Self::with_source(device, export, super::FRACTAL_SHADER.into())
+    }
+
+    pub fn with_source(device: &Device, export: bool, source: std::sync::Arc<str>) -> Self {
         let mask_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Read adaptive sampling mask"),
             entries: &[BindGroupLayoutEntry {
@@ -92,7 +100,7 @@ impl Pipelines {
             label: Some("Adaptive sampling convergence"), layout: None, module: &shader, entry_point: Some("check_noise"),
             compilation_options: Default::default(), cache: None,
         });
-        Self { mask_layout, check, samples: Default::default(), export }
+        Self { mask_layout, check, samples: Default::default(), export, source }
     }
 
     pub fn sample_pipeline(&self, device: &Device, camera: &BindGroupLayout, denoise: bool) -> &RenderPipeline {
@@ -101,7 +109,7 @@ impl Pipelines {
                 label: Some("Adaptive sampling"), bind_group_layouts: &[camera, &self.mask_layout], push_constant_ranges: &[],
             });
             let shader = device.create_shader_module(ShaderModuleDescriptor {
-                label: Some("Adaptive sampling"), source: ShaderSource::Wgsl(super::FRACTAL_SHADER.into()),
+                label: Some("Adaptive sampling"), source: ShaderSource::Wgsl(self.source.as_ref().into()),
             });
             let entry = match (self.export, denoise) {
                 (true, false) => "fs_noise_export",
@@ -317,9 +325,9 @@ mod tests {
             label: None, size: crate::CAMERA_UNIFORM_BYTES, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let camera_layout = crate::hdri::layout(&device, false);
-        let environment = crate::hdri::upload(&device, &queue, 1, 1, &[0.0; 3]);
+        let environment = crate::hdri::from_rgb(1, 1, &[0.0; 3]);
         let blue_noise = crate::pixel_sampling::blue_noise_view(&device, &queue);
-        let camera_bind = crate::hdri::bind(&device, &camera_layout, &camera, &environment, &blue_noise);
+        let camera_bind = crate::hdri::bind(&device, &queue, &camera_layout, &camera, &environment, &blue_noise);
         let accumulation = device.create_texture(&TextureDescriptor {
             label: Some("Benchmark accumulation"),
             size: Extent3d { width, height, depth_or_array_layers: 1 },
@@ -330,7 +338,7 @@ mod tests {
         let pipelines = Pipelines::new(&device, false);
         let buffers = Buffers::new(&device, &pipelines, &accumulation);
         let adaptive = pipelines.sample_pipeline(&device, &camera_layout, false);
-        let uniform = crate::export::sample_pipeline(&device, &camera_layout, "fs_progress", false);
+        let uniform = crate::gpu_render::still::sample_pipeline(&device, &camera_layout, "fs_progress", false);
         let queries = device.create_query_set(&QuerySetDescriptor { label: None, ty: QueryType::Timestamp, count: 2 });
         let resolve = device.create_buffer(&BufferDescriptor {
             label: None, size: 16, usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC, mapped_at_creation: false,

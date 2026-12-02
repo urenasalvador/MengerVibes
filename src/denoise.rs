@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -9,7 +11,8 @@ fn library_path() -> Option<PathBuf> {
     Some(executable.parent()?.join("oidn/bin").join(LIBRARY_NAME))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Backend {
     Cpu,
     Gpu,
@@ -56,6 +59,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[cfg(test)]
+    pub(crate) fn color_pixels(&self) -> &[[f32; 3]] {
+        &self.planes[0]
+    }
+
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let pixels = width as usize * height as usize;
         let mut planes = std::array::from_fn(|_| Vec::new());
@@ -90,9 +98,9 @@ impl Frame {
         }
     }
 
-    pub fn finish(mut self, runtime: &Runtime, contrast: f32, cancel: &AtomicBool) -> Result<image::RgbaImage, String> {
+    pub fn finish(mut self, runtime: &Runtime, contrast: f32, uniforms: &[f32], cancel: &AtomicBool) -> Result<image::RgbaImage, String> {
         runtime.filter(&mut self, cancel)?;
-        self.into_png(contrast)
+        self.into_png(contrast, uniforms)
     }
 
     pub fn finish_viewport(mut self, backend: Backend, cancel: &AtomicBool) -> Result<(Vec<u8>, std::time::Instant), String> {
@@ -109,12 +117,13 @@ impl Frame {
         Ok((packed, filtered_at))
     }
 
-    pub(super) fn into_png(self, contrast: f32) -> Result<image::RgbaImage, String> {
+    pub(super) fn into_png(self, contrast: f32, uniforms: &[f32]) -> Result<image::RgbaImage, String> {
         let [color, _, _] = self.planes;
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(color.len() * 4).map_err(|_| "Not enough memory for the denoised PNG".to_string())?;
         for pixel in color {
-            rgba.extend(display_pixel(pixel, contrast));
+            rgba.extend(crate::color_management::encode(pixel, contrast, uniforms));
+            rgba.push(255);
         }
         image::RgbaImage::from_raw(self.width, self.height, rgba).ok_or_else(|| "Invalid output dimensions".into())
     }
@@ -123,23 +132,6 @@ impl Frame {
     pub(super) fn guides(&self) -> [&[[f32; 3]]; 2] {
         [&self.planes[1], &self.planes[2]]
     }
-}
-
-// Keep this conversion in sync with contrast.wgsl and the sRGB export target.
-fn display_pixel(mut rgb: [f32; 3], contrast: f32) -> [u8; 4] {
-    if contrast > 0.0 && contrast != 1.0 {
-        let luma = (rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722).max(0.00001);
-        let t = ((luma - 0.35) / 0.65).clamp(0.0, 1.0);
-        let blend = t * t * (3.0 - 2.0 * t);
-        let ratio = (luma / 0.18).clamp(0.0001, 3.0) * (1.0 - blend) + blend;
-        rgb = rgb.map(|channel| channel * ratio.powf(contrast - 1.0));
-    }
-    let [r, g, b] = rgb.map(|channel| {
-        let linear = channel.clamp(0.0, 1.0);
-        let srgb = if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
-        (srgb * 255.0).round() as u8
-    });
-    [r, g, b, 255]
 }
 
 #[cfg(windows)]

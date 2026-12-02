@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, mpsc},
@@ -6,7 +8,9 @@ use std::{
 
 use winit::{dpi::PhysicalSize, event_loop::EventLoopProxy, window::Window};
 
-use crate::{APP_NAME, Renderer};
+use crate::Renderer;
+#[cfg(windows)]
+use crate::APP_NAME;
 
 type SurfaceResult = Result<(wgpu::Instance, wgpu::Surface<'static>), String>;
 
@@ -38,12 +42,13 @@ impl Default for Startup {
 
 impl Startup {
     pub(crate) fn start(&mut self, size: PhysicalSize<u32>, proxy: EventLoopProxy<Event>) {
-        self.started = Some(Instant::now());
-        self.next_repaint = Some(Instant::now() + Duration::from_secs(1));
+        let start = Instant::now();
+        self.started = Some(start);
+        self.next_repaint = Some(start + Duration::from_secs(1));
 
         let worker = std::thread::Builder::new().name("graphics-startup".into()).spawn(move || {
             let stage = |name| {
-                println!("Startup: {name}");
+                println!("Startup +{:.2}s: {name}", start.elapsed().as_secs_f64());
                 let _ = proxy.send_event(Event::Stage(name));
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
@@ -87,11 +92,10 @@ impl Startup {
             };
             (format!("{}  ·  {elapsed}s", self.stage), detail.into())
         };
-        window.set_title(&format!("{APP_NAME} - {status}"));
         #[cfg(windows)]
         paint_windows(window, &status, &detail);
         #[cfg(not(windows))]
-        let _ = detail;
+        let _ = (window, status, detail);
     }
 }
 
@@ -160,10 +164,10 @@ mod tests {
         let mut app = App::default();
         app.lighting.shadows = false;
         app.lighting.bounces = 1;
-        let mut capture = |app: &App, divisor: u32, adaptive: bool, reference: bool, frame: u32| -> Result<_, String> {
+        let mut capture = |app: &App, divisor: f32, adaptive: bool, reference: bool, frame: u32| -> Result<_, String> {
             let progress = reference.then_some(0);
             let mut data = app.camera_uniforms(extent.map(|side| side as f32), progress, [0.0; 4], false);
-            let size = extent.map(|side| side.div_ceil(divisor));
+            let size = extent.map(|side| crate::adaptive_viewport::scaled(side, divisor));
             if !reference {
                 data[crate::MOVING_SAMPLES_UNIFORM] = 1.0;
                 data[crate::MOVING_BOUNCES_UNIFORM] = 1.0;
@@ -176,7 +180,7 @@ mod tests {
             let image = renderer.render(data, progress, reference, None, size, gui, ctx, true, adaptive, work)
                 .ok_or("Navigation capture unavailable")??;
             let ms = start.elapsed().as_secs_f64() * 1000.0;
-            let stats = renderer.poll_viewport_work().flatten();
+            let stats = renderer.viewport.poll_viewport_work().flatten();
             let small = image::imageops::resize(&image, 10, 6, image::imageops::FilterType::Triangle);
             Ok((small, ms, stats))
         };
@@ -196,7 +200,7 @@ mod tests {
             app.lighting.path_traced = interior;
             if interior { app.camera.position = [0.0; 3]; }
             app.extra_mutations = mutations.iter().map(|&formula| MutationStage { formula: Some(formula), ..Default::default() }).collect();
-            let legacy_divisor = if mutations.is_empty() { 1 } else { 4 };
+            let legacy_divisor = if mutations.is_empty() { 1.0 } else { 4.0 };
             let mut scheduler = AdaptiveViewport::default();
             let mut elapsed = [Vec::new(), Vec::new()];
             let mut errors = [0.0; 2];
@@ -207,10 +211,10 @@ mod tests {
             let yaw = app.camera.yaw;
             // Warm up both paths, then alternate large turns within one session.
             capture(&app, legacy_divisor, false, false, 0)?;
-            capture(&app, 4, true, false, 0)?;
+            capture(&app, 4.0, true, false, 0)?;
             for (frame, offset) in [0.0, 0.43, -0.35, 0.64, -0.19].into_iter().enumerate() {
                 app.camera.yaw = yaw + offset;
-                let (reference, _, _) = capture(&app, 1, false, true, 0)?;
+                let (reference, _, _) = capture(&app, 1.0, false, true, 0)?;
                 let (legacy, legacy_ms, _) = capture(&app, legacy_divisor, false, false, frame as u32)?;
                 let divisor = scheduler.divisor();
                 let (adaptive, adaptive_ms, stats) = capture(&app, divisor, true, false, frame as u32)?;
@@ -259,6 +263,8 @@ mod tests {
                     Event::CreateSurface { instance, reply } => create_surface(self.window.as_ref().unwrap().clone(), instance, reply),
                     Event::Finished(result) => {
                         self.result = Some(result.and_then(|mut renderer| {
+                            assert!(renderer.viewport.viewport_pipelines().is_none());
+                            renderer.viewport.prepare_legacy_viewport_for_tests();
                             let mut app = crate::App::default();
                             app.fractal = crate::Fractal::Mandelbox;
                             app.camera.position = [0.93724036, -0.018842345, 1.1496642];
@@ -278,16 +284,16 @@ mod tests {
                             let extent = [renderer.config.width, renderer.config.height];
                             let size = extent.map(|side| side as f32);
                             let ctx = egui::Context::default();
-                            renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            renderer.viewport.device.push_error_scope(wgpu::ErrorFilter::Validation);
                             let tiles = renderer.config.width.div_ceil(crate::REFINE_TILE_WIDTH)
                                 * renderer.config.height.div_ceil(crate::REFINE_TILE_HEIGHT);
                             let mut capture = |progress: Option<u32>, tile, divisor, adaptive| -> Result<image::RgbaImage, String> {
-                                let _ = renderer.poll_viewport_work();
+                                let _ = renderer.viewport.poll_viewport_work();
                                 let mut data = app.camera_uniforms(size, progress, [0.0; 4], false);
                                 let gui = ctx.run(egui::RawInput::default(), |_| {});
                                 let render_size = extent.map(|side| side.div_ceil(divisor));
                                 let preview = (adaptive && progress.is_none()).then_some(crate::adaptive_viewport::PreviewWork {
-                                    size: render_size, divisor, samples: 1,
+                                    size: render_size, divisor: divisor as f32, samples: 1,
                                 });
                                 if preview.is_some() { data[18] = (app.quality * 1.25).min(4.0).max(app.quality); }
                                 renderer.render(data, progress, progress.is_some(), tile, render_size, gui, &ctx, true, adaptive, preview)
@@ -314,13 +320,31 @@ mod tests {
                             if mean_difference > 26.0 {
                                 return Err(format!("Menger blend lost its overall structure during navigation ({mean_difference:.1})"));
                             }
-                            let _ = renderer.poll_viewport_work();
+                            let _ = renderer.viewport.poll_viewport_work();
+                            if tiles > 1 {
+                                let mut false_color_capture = |sample, tile| -> Result<image::RgbaImage, String> {
+                                    let mut data = app.camera_uniforms(size, Some(sample), [0.0; 4], false);
+                                    data[crate::SCENE_OPTIONS_UNIFORM + 2] = 2.0;
+                                    let gui = ctx.run(egui::RawInput::default(), |_| {});
+                                    renderer.render(data, Some(sample), true, tile, extent, gui, &ctx, true, false, None)
+                                        .ok_or_else(|| "False Color capture unavailable".to_string())?
+                                };
+                                let first = false_color_capture(0, None)?;
+                                let partial = false_color_capture(1, Some(0..1))?;
+                                if partial != first {
+                                    return Err("False Color displayed an incomplete pass".into());
+                                }
+                                let second = false_color_capture(1, Some(1..tiles))?;
+                                if second == first {
+                                    return Err("False Color did not present the completed pass".into());
+                                }
+                            }
                             crate::intelligent_sampling::compare_viewport_sampling(&mut renderer, &ctx, &mut app, extent)?;
                             compare_navigation(&mut renderer, &ctx, extent)?;
                             let settings = crate::noise_sampling::Settings { enabled: true, threshold: 0.01, min_samples: 2 };
-                            renderer.noise_plan = settings.plan(8);
-                            let noise_pipelines = renderer.noise_pipelines.get_or_init(|| crate::noise_sampling::Pipelines::new(&renderer.device, false));
-                            noise_pipelines.sample_pipeline(&renderer.device, &renderer.camera_layout, false);
+                            renderer.viewport.noise_plan = settings.plan(8);
+                            let noise_pipelines = renderer.viewport.noise_pipelines.get_or_init(|| crate::noise_sampling::Pipelines::new(&renderer.viewport.device, false));
+                            noise_pipelines.sample_pipeline(&renderer.viewport.device, &renderer.viewport.camera_layout, false);
                             let mut empty = crate::App::default();
                             empty.camera.position = [100.0; 3];
                             empty.camera.yaw = 0.0;
@@ -331,14 +355,14 @@ mod tests {
                                 renderer.render(data, Some(index), true, None, extent, gui, &ctx, true, false, None)
                                     .ok_or("Adaptive viewport capture unavailable")??;
                             }
-                            renderer.poll_noise_sampling();
-                            if renderer.noise_remaining != Some(0)
-                                || renderer.noise_tiles.as_ref().is_none_or(|tiles| tiles.len() != 0)
+                            renderer.viewport.poll_noise_sampling();
+                            if renderer.viewport.noise_remaining != Some(0)
+                                || renderer.viewport.noise_tiles.as_ref().is_none_or(|tiles| tiles.len() != 0)
                             {
                                 return Err("The uniform background did not converge after two samples".into());
                             }
-                            renderer.noise_remaining = None;
-                            renderer.noise_tiles = None;
+                            renderer.viewport.noise_remaining = None;
+                            renderer.viewport.noise_tiles = None;
                             empty.camera.position = [0.0, 0.0, 10.0];
                             empty.effects.dof_enabled = true;
                             empty.effects.aperture = 0.04;
@@ -349,20 +373,20 @@ mod tests {
                                 renderer.render(data, Some(index), true, None, extent, gui, &ctx, true, false, None)
                                     .ok_or("Adaptive viewport capture unavailable")??;
                             }
-                            renderer.poll_noise_sampling();
+                            renderer.viewport.poll_noise_sampling();
                             let [columns, rows] = crate::noise_sampling::viewport_tile_grid(extent);
                             let total = columns * rows;
-                            let tiles = renderer.noise_tiles.take().ok_or("No active viewport tiles reported")?;
+                            let tiles = renderer.viewport.noise_tiles.take().ok_or("No active viewport tiles reported")?;
                             if !(1..total).contains(&tiles.len()) {
                                 return Err(format!("The viewport did not isolate noisy tiles: {} of {total} remain", tiles.len()));
                             }
                             let render_pass = |renderer: &mut crate::Renderer| -> Result<_, String> {
-                                let tile_count = renderer.noise_tiles.as_ref().map_or(total, crate::noise_sampling::ActiveTiles::len);
+                                let tile_count = renderer.viewport.noise_tiles.as_ref().map_or(total, crate::noise_sampling::ActiveTiles::len);
                                 let start = Instant::now();
                                 let mut submissions = 0;
                                 let mut cursor = 0;
                                 while cursor < tile_count {
-                                    let end = renderer.noise_tiles.as_ref().map_or(cursor + 1, |active| active.batch_end(cursor, 1));
+                                    let end = renderer.viewport.noise_tiles.as_ref().map_or(cursor + 1, |active| active.batch_end(cursor, 1));
                                     let data = empty.camera_uniforms(size, Some(2), [0.0; 4], false);
                                     let gui = ctx.run(egui::RawInput::default(), |_| {});
                                     let capture = end == tile_count;
@@ -381,11 +405,11 @@ mod tests {
                             let mut old_submissions = 0;
                             let mut new_submissions = 0;
                             for _ in 0..4 {
-                                renderer.noise_tiles = None;
+                                renderer.viewport.noise_tiles = None;
                                 let (old_count, old_ms) = render_pass(&mut renderer)?;
-                                renderer.noise_tiles = active.take();
+                                renderer.viewport.noise_tiles = active.take();
                                 let (new_count, new_ms) = render_pass(&mut renderer)?;
-                                active = renderer.noise_tiles.take();
+                                active = renderer.viewport.noise_tiles.take();
                                 old_submissions = old_count;
                                 new_submissions = new_count;
                                 old_times.push(old_ms);
@@ -396,9 +420,9 @@ mod tests {
                             if new_submissions >= old_submissions { return Err("Sparse viewport work did not reduce submissions".into()); }
                             println!("Viewport: {active_count}/{total} active tiles, {old_submissions} to {new_submissions} frame submissions; {:.1} to {:.1} ms per pass",
                                 (old_times[1] + old_times[2]) * 0.5, (new_times[1] + new_times[2]) * 0.5);
-                            renderer.noise_plan = None;
-                            renderer.noise_remaining = None;
-                            renderer.noise_tiles = None;
+                            renderer.viewport.noise_plan = None;
+                            renderer.viewport.noise_remaining = None;
+                            renderer.viewport.noise_tiles = None;
                             app.effects.aperture = 0.04;
                             app.effects.focus = 0.15;
                             let mut capture_dof = |app: &crate::App, sample, advance| -> Result<image::RgbaImage, String> {
@@ -494,20 +518,20 @@ mod tests {
                                 .into_iter().filter(|backend| backend.available())
                             {
                                 crate::intelligent_sampling::wait_for_pipelines(&mut renderer, true)?;
-                                renderer.intelligent_sampling.enabled = true;
-                                renderer.viewport_denoise.configure(Some(backend), true);
+                                renderer.viewport.intelligent_sampling.enabled = true;
+                                renderer.viewport.viewport_denoise.configure(Some(backend), true);
                                 let start_denoiser = |renderer: &mut crate::Renderer, samples| {
                                     let (done, finished) = std::sync::mpsc::channel();
-                                    renderer.viewport_denoise.start(&renderer.device, &renderer.queue, &renderer.accumulation,
+                                    renderer.viewport.viewport_denoise.start(&renderer.viewport.device, &renderer.viewport.queue, &renderer.viewport.accumulation,
                                         denoise_extent, samples, 6, crate::viewport_denoise::DEFAULT_INTERVAL, move || { let _ = done.send(()); });
                                     finished
                                 };
                                 let present_denoised = |renderer: &mut crate::Renderer, finished: std::sync::mpsc::Receiver<()>, samples, traced| -> Result<image::RgbaImage, String> {
                                     finished.recv_timeout(Duration::from_secs(15)).map_err(|error| error.to_string())?;
-                                    renderer.poll_viewport_denoise();
-                                    if let Some(error) = &renderer.viewport_denoise.error { return Err(error.clone()); }
+                                    renderer.viewport.poll_viewport_denoise();
+                                    if let Some(error) = &renderer.viewport.viewport_denoise.error { return Err(error.clone()); }
                                     let image = capture_denoise(renderer, traced, false)?;
-                                    let timing = renderer.viewport_denoise.presented.as_ref()
+                                    let timing = renderer.viewport.viewport_denoise.presented.as_ref()
                                         .filter(|timing| timing.samples == samples && timing.traced_samples == traced)
                                         .ok_or_else(|| format!("{} did not present {samples} spp with {traced} spp traced", backend.label()))?;
                                     println!("{} | {} spp filtered, {} traced at presentation | readback {:.1} ms | prepare {:.1} ms | OIDN {:.1} ms | to present {:.1} ms",
@@ -517,7 +541,7 @@ mod tests {
                                 };
                                 let noisy = capture_denoise(&mut renderer, 0, true)?;
                                 let first = start_denoiser(&mut renderer, 1);
-                                assert!(renderer.viewport_denoise.awaiting_first_preview());
+                                assert!(renderer.viewport.viewport_denoise.awaiting_first_preview());
                                 let early = present_denoised(&mut renderer, first, 1, 1)?;
                                 if noisy == early {
                                     return Err(format!("{} did not filter the first viewport sample", backend.label()));
@@ -526,7 +550,7 @@ mod tests {
                                     capture_denoise(&mut renderer, sample, true)?;
                                 }
                                 let intermediate = start_denoiser(&mut renderer, 4);
-                                assert!(!renderer.viewport_denoise.awaiting_first_preview());
+                                assert!(!renderer.viewport.viewport_denoise.awaiting_first_preview());
                                 capture_denoise(&mut renderer, 4, true)?;
                                 if early != capture_denoise(&mut renderer, 5, true)? {
                                     return Err("First filtered viewport was lost during refinement".into());
@@ -537,14 +561,14 @@ mod tests {
                                 if early == intermediate || intermediate == final_image {
                                     return Err(format!("{} did not refine the filtered viewport", backend.label()));
                                 }
-                                renderer.viewport_denoise.configure(None, true);
+                                renderer.viewport.viewport_denoise.configure(None, true);
                                 let raw = capture_denoise(&mut renderer, 6, false)?;
-                                if raw == final_image || renderer.viewport_denoise.display.is_some() {
+                                if raw == final_image || renderer.viewport.viewport_denoise.display.is_some() {
                                     return Err("The final viewport was still filtered after disabling denoising".into());
                                 }
-                                renderer.intelligent_sampling.enabled = false;
+                                renderer.viewport.intelligent_sampling.enabled = false;
                             }
-                            match pollster::block_on(renderer.device.pop_error_scope()) {
+                            match pollster::block_on(renderer.viewport.device.pop_error_scope()) {
                                 Some(error) => Err(error.to_string()),
                                 None => Ok(()),
                             }

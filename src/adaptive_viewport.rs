@@ -1,12 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::{sync::mpsc, time::{Duration, Instant}};
 
 pub(crate) const DEFAULT_BUDGET_MS: u32 = 24;
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Side-length divisors the viewport can render at, coarsest first. Neighbouring levels differ by a
+/// factor of 1.33 or 1.5 per side (1.8 or 2.25 in pixels), so the resolution can follow the budget
+/// more closely than with halvings only.
+const DIVISORS: [f32; 5] = [4.0, 3.0, 2.0, 1.5, 1.0];
+
+/// Size of one side of a frame rendered at `divisor` times fewer pixels per side.
+pub(crate) fn scaled(side: u32, divisor: f32) -> u32 {
+    ((side as f32 / divisor).ceil() as u32).max(1)
+}
 
 pub(crate) struct AdaptiveViewport {
     pub enabled: bool,
     pub budget_ms: u32,
-    divisor: u32,
+    level: usize,
     ms_per_ray: Option<f64>,
     affordable_passes: u8,
     promotion_cooldown: u8,
@@ -15,14 +26,14 @@ pub(crate) struct AdaptiveViewport {
 
 impl Default for AdaptiveViewport {
     fn default() -> Self {
-        Self { enabled: true, budget_ms: DEFAULT_BUDGET_MS, divisor: 4,
+        Self { enabled: true, budget_ms: DEFAULT_BUDGET_MS, level: 0,
             ms_per_ray: None, affordable_passes: 0, promotion_cooldown: 0, last: None }
     }
 }
 
 pub(crate) struct PassStats {
     pub size: [u32; 2],
-    divisor: u32,
+    divisor: f32,
     pub rays: u64,
     pub ms: f64,
     pub gpu: bool,
@@ -33,14 +44,14 @@ pub(crate) struct PassStats {
 
 impl AdaptiveViewport {
     pub fn restart(&mut self) {
-        self.divisor = 4;
+        self.level = 0;
         self.ms_per_ray = None;
         self.affordable_passes = 0;
         self.promotion_cooldown = 0;
         self.last = None;
     }
 
-    pub fn divisor(&self) -> u32 { self.divisor }
+    pub fn divisor(&self) -> f32 { DIVISORS[self.level] }
 
     pub fn observe(&mut self, stats: PassStats) {
         let gpu_cost = stats.ms + stats.metrics_ms.unwrap_or(0.0);
@@ -48,19 +59,20 @@ impl AdaptiveViewport {
         let smoothed = self.ms_per_ray.map_or(ms_per_ray, |previous| previous * 0.7 + ms_per_ray * 0.3);
         self.ms_per_ray = Some(smoothed);
         let budget = f64::from(self.budget_ms);
-        if self.divisor < 4 && (gpu_cost > budget * 1.2 || stats.completion_ms > budget * 1.5) {
-            self.divisor *= 2;
+        let divisor = self.divisor();
+        if self.level > 0 && (gpu_cost > budget * 1.2 || stats.completion_ms > budget * 1.5) {
+            self.level -= 1;
             self.affordable_passes = 0;
             self.promotion_cooldown = 8;
         } else if self.promotion_cooldown > 0 {
             self.promotion_cooldown -= 1;
-        } else if self.divisor > 1 && self.divisor == stats.divisor
-            && smoothed * stats.rays as f64 * 4.0 < budget
+        } else if self.level + 1 < DIVISORS.len() && divisor == stats.divisor
+            && smoothed * stats.rays as f64 * f64::from((divisor / DIVISORS[self.level + 1]).powi(2)) < budget
             && stats.valid_fraction.is_none_or(|fraction| fraction >= 0.90)
         {
             self.affordable_passes += 1;
             if self.affordable_passes >= 2 {
-                self.divisor /= 2;
+                self.level += 1;
                 self.affordable_passes = 0;
             }
         } else {
@@ -72,7 +84,7 @@ impl AdaptiveViewport {
 
 pub(crate) struct PreviewWork {
     pub size: [u32; 2],
-    pub divisor: u32,
+    pub divisor: f32,
     pub samples: u32,
 }
 
@@ -198,32 +210,54 @@ mod tests {
     #[test]
     fn promotes_with_headroom_and_backs_off_on_expensive_frames() {
         let mut viewport = AdaptiveViewport::default();
-        let pass = |divisor, ms| PassStats { divisor, size: [640 / divisor, 360 / divisor],
-            rays: 640 * 360 / u64::from(divisor * divisor), ms, gpu: true, valid_fraction: Some(1.0),
-            metrics_ms: None, completion_ms: ms };
-        assert_eq!(viewport.divisor(), 4);
-        viewport.observe(pass(4, 1.0));
-        assert_eq!(viewport.divisor(), 4);
-        viewport.observe(pass(4, 1.0));
-        assert_eq!(viewport.divisor(), 2);
-        viewport.observe(pass(2, 4.0));
-        viewport.observe(pass(2, 4.0));
-        assert_eq!(viewport.divisor(), 1);
-        viewport.observe(pass(1, 27.0));
-        assert_eq!(viewport.divisor(), 1);
-        viewport.observe(pass(1, 40.0));
-        assert_eq!(viewport.divisor(), 2);
-        for _ in 0..8 {
-            viewport.observe(pass(2, 4.0));
-            assert_eq!(viewport.divisor(), 2);
+        // The cost of a pass is proportional to its rays, so the prediction for the next level is exact.
+        let pass = |divisor: f32, per_ray: f64| {
+            let size = [scaled(640, divisor), scaled(360, divisor)];
+            let rays = u64::from(size[0]) * u64::from(size[1]);
+            let ms = per_ray * rays as f64;
+            PassStats { divisor, size, rays, ms, gpu: true, valid_fraction: Some(1.0), metrics_ms: None, completion_ms: ms }
+        };
+        assert_eq!(scaled(1400, 4.0), 350);
+        assert_eq!(scaled(1401, 4.0), 351);
+        assert_eq!(scaled(1400, 1.5), 934);
+        assert_eq!(scaled(1, 4.0), 1);
+        assert_eq!(viewport.divisor(), 4.0);
+        // 0.0004 ms per ray: 5.8 ms at 1/4, and the next level (1.8 times the pixels) fits the 24 ms budget.
+        viewport.observe(pass(4.0, 0.0004));
+        assert_eq!(viewport.divisor(), 4.0);
+        viewport.observe(pass(4.0, 0.0004));
+        assert_eq!(viewport.divisor(), 3.0);
+        // 10.3 ms at divisor 3; the next level (2.25 times the pixels) predicts 23.1 ms, still inside the budget.
+        viewport.observe(pass(3.0, 0.0004));
+        viewport.observe(pass(3.0, 0.0004));
+        assert_eq!(viewport.divisor(), 2.0);
+        // 23.0 ms at divisor 2; divisor 1.5 would predict 41 ms, so it stays.
+        for _ in 0..4 {
+            viewport.observe(pass(2.0, 0.0004));
+            assert_eq!(viewport.divisor(), 2.0);
         }
+        // An expensive pass backs off one level and holds there for the cooldown.
+        viewport.observe(pass(2.0, 0.0008));
+        assert_eq!(viewport.divisor(), 3.0);
+        for _ in 0..8 {
+            viewport.observe(pass(3.0, 0.00005));
+            assert_eq!(viewport.divisor(), 3.0);
+        }
+        // A cheap scene climbs to full resolution, one level every two passes.
         viewport.restart();
-        assert_eq!(viewport.divisor(), 4);
+        assert_eq!(viewport.divisor(), 4.0);
         assert!(viewport.last.is_none());
-        viewport.observe(pass(4, 5.8));
-        viewport.observe(pass(4, 5.8));
-        assert_eq!(viewport.divisor(), 2);
-        for _ in 0..4 { viewport.observe(pass(2, 16.7)); }
-        assert_eq!(viewport.divisor(), 2);
+        let mut seen = vec![viewport.divisor()];
+        for _ in 0..12 {
+            let divisor = viewport.divisor();
+            viewport.observe(pass(divisor, 0.00001));
+            if seen.last() != Some(&viewport.divisor()) {
+                seen.push(viewport.divisor());
+            }
+        }
+        assert_eq!(seen, [4.0, 3.0, 2.0, 1.5, 1.0]);
+        // At full resolution an expensive pass goes back one level.
+        viewport.observe(pass(1.0, 0.0002));
+        assert_eq!(viewport.divisor(), 1.5);
     }
 }

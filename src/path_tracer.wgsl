@@ -73,13 +73,11 @@ fn mis_weight(pdf: f32, other_pdf: f32) -> f32 {
     return pdf * pdf / (pdf * pdf + other_pdf * other_pdf);
 }
 
-fn world_radiance(direction: vec3<f32>) -> vec3<f32> {
-    let style = u32(camera.path_settings.y);
-    let tint = camera.environment_and_light_radius.rgb;
+fn environment_radiance(direction: vec3<f32>, style: u32, tint: vec3<f32>, rotation: f32, image: texture_2d<f32>) -> vec3<f32> {
     if (style == 0u) { return tint; }
-    let ray = rotate_environment(direction, camera.path_settings.z);
+    let ray = rotate_environment(direction, rotation);
     if (style == 10u) {
-        let dims = vec2<i32>(textureDimensions(panorama));
+        let dims = vec2<i32>(textureDimensions(image));
         let uv = panorama_uv(ray);
         let texel = uv * vec2<f32>(dims) - 0.5;
         let base = vec2<i32>(floor(texel));
@@ -88,10 +86,10 @@ fn world_radiance(direction: vec3<f32>) -> vec3<f32> {
         let x1 = (x0 + 1) % dims.x;
         let y0 = clamp(base.y, 0, dims.y - 1);
         let y1 = clamp(base.y + 1, 0, dims.y - 1);
-        let upper = mix(textureLoad(panorama, vec2<i32>(x0, y0), 0).rgb,
-            textureLoad(panorama, vec2<i32>(x1, y0), 0).rgb, fraction.x);
-        let lower = mix(textureLoad(panorama, vec2<i32>(x0, y1), 0).rgb,
-            textureLoad(panorama, vec2<i32>(x1, y1), 0).rgb, fraction.x);
+        let upper = mix(textureLoad(image, vec2<i32>(x0, y0), 0).rgb,
+            textureLoad(image, vec2<i32>(x1, y0), 0).rgb, fraction.x);
+        let lower = mix(textureLoad(image, vec2<i32>(x0, y1), 0).rgb,
+            textureLoad(image, vec2<i32>(x1, y1), 0).rgb, fraction.x);
         return tint * mix(upper, lower, fraction.y);
     }
     var key = vec3<f32>(1.0, 0.94, 0.83);
@@ -114,7 +112,18 @@ fn world_radiance(direction: vec3<f32>) -> vec3<f32> {
     return tint * (0.18 * fill + 4.0 * key * key_lobe + 0.9 * fill * fill_lobe + 2.0 * rim * rim_lobe);
 }
 
+fn world_radiance(direction: vec3<f32>) -> vec3<f32> {
+    return environment_radiance(direction, u32(camera.path_settings.y),
+        camera.environment_and_light_radius.rgb, camera.path_settings.z, panorama);
+}
+
 fn camera_background(background: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
+    if (camera.scene_background.w > 0.5 && camera.parameters.w < 0.5) {
+        if (camera.scene_background.w > 1.5) { return background; }
+        let style = u32(camera.scene_background.x);
+        return environment_radiance(direction, style, background, camera.scene_background.y, background_panorama)
+            * exp2(camera.display.x);
+    }
     if ((camera.path_settings.x > 0.5 || u32(camera.path_settings.y) == 10u) && camera.path_display.x > 0.5) {
         return world_radiance(direction) * exp2(camera.display.x);
     }
@@ -271,6 +280,38 @@ fn path_bsdf(material: PathMaterial, n: vec3<f32>, view: vec3<f32>, light: vec3<
     return PathBsdf(base.value * transmission + coat.value * material.coat, mix(base.pdf, coat.pdf, 0.25 * material.coat));
 }
 
+// The sun evaluated in one direction against a nearly mirror-like lobe (a clear coat, a low
+// roughness) lights isolated pixels whose normal happens to reflect it, with values tens of
+// thousands of times the diffuse level. Widening the lobe for the sun term, by the sun's angular
+// radius and never less than a small floor, turns those pixels into a soft highlight. It is not
+// used where the sun cone is integrated and weighted against the lobe.
+fn sun_widening(single_direction: bool) -> f32 {
+    let angular_radius = sqrt(2.0 * max(camera.environment_and_light_radius.w, 0.0));
+    return select(0.02, max(0.02, 0.5 * angular_radius), single_direction);
+}
+
+fn sun_lobe(material: PathMaterial, widening: f32) -> PathMaterial {
+    var result = material;
+    result.alpha = min(material.alpha + widening, 1.0);
+    result.coat_alpha = min(material.coat_alpha + widening, 1.0);
+    return result;
+}
+
+// A bounce direction chosen by the material: the clear coat with probability 0.25 * coat, the
+// base specular lobe with its own probability and a cosine-weighted direction otherwise. The
+// density is the `pdf` of `path_bsdf`.
+fn sample_lobe(material: PathMaterial, n: vec3<f32>, view: vec3<f32>, lobe: f32, radial_sample: f32, angle_sample: f32) -> vec3<f32> {
+    var ray = path_direction(n, sqrt(1.0 - radial_sample), angle_sample);
+    let coat_probability = 0.25 * material.coat;
+    if (lobe < mix(material.specular_probability, 1.0, coat_probability)) {
+        let alpha = select(material.alpha, material.coat_alpha, lobe < coat_probability);
+        let alpha2 = alpha * alpha;
+        let cosine = sqrt((1.0 - radial_sample) / (1.0 - radial_sample + alpha2 * radial_sample));
+        ray = reflect(-view, path_direction(n, cosine, angle_sample));
+    }
+    return ray;
+}
+
 // Negative distances distinguish a clear escape (-1) from an inconclusive march (-2).
 fn path_intersection(origin: vec3<f32>, ray: vec3<f32>, side: f32, quality: f32, refined: bool) -> f32 {
     var travel = 0.0;
@@ -316,6 +357,13 @@ fn trace_light_path(first_point: vec3<f32>, first_normal: vec3<f32>, first_view:
     let elevation = camera.light_settings.y;
     let sun = vec3<f32>(sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation));
     let sun_radiance = camera.light_color_metallic.rgb * camera.light_settings.z * PATH_PI;
+    // A sun with an angular radius is a cone of directions chosen uniformly in solid angle. It is
+    // sampled twice: by choosing a direction inside the cone and by the material's own bounce
+    // directions, weighted against each other. Evaluating a nearly mirror-like lobe (a clear
+    // coat) at one random direction of the cone alone gives isolated, extremely bright pixels.
+    let sun_cone = camera.environment_and_light_radius.w;
+    let soft_sun = refined && camera.display.w > 0.5 && sun_cone > 0.0 && camera.light_settings.z > 0.0;
+    let sun_solid_angle = 2.0 * PATH_PI * sun_cone;
     var importance_dims = vec2<u32>(1u);
     if (refined && u32(camera.path_settings.y) == 10u && any(camera.environment_and_light_radius.rgb > vec3<f32>(0.0))) {
         importance_dims = textureDimensions(panorama_importance);
@@ -341,7 +389,14 @@ fn trace_light_path(first_point: vec3<f32>, first_normal: vec3<f32>, first_view:
             let cosine = max(dot(n, light), 0.0);
             if (cosine > 0.0) {
                 let blocked = camera.display.w > 0.5 && directional_shadow(point, n, light, PATH_ITERATIONS, side, travel);
-                if (!blocked) { radiance += throughput * path_bsdf(material, n, view, light).value * sun_radiance * cosine; }
+                if (!blocked) {
+                    var sun_material = material;
+                    if (!soft_sun) { sun_material = sun_lobe(material, sun_widening(true)); }
+                    let sun_bsdf = path_bsdf(sun_material, n, view, light);
+                    var sun_weight = 1.0;
+                    if (soft_sun) { sun_weight = mis_weight(1.0 / sun_solid_angle, sun_bsdf.pdf); }
+                    radiance += throughput * sun_bsdf.value * sun_radiance * cosine * sun_weight;
+                }
             }
         }
 
@@ -387,6 +442,10 @@ fn trace_light_path(first_point: vec3<f32>, first_normal: vec3<f32>, first_view:
                 var weight = 1.0;
                 if (sample_environment) { weight = mis_weight(bsdf.pdf, panorama_pdf(ray, importance_dims)); }
                 radiance += throughput * world_radiance(ray) * weight;
+                if (soft_sun && dot(ray, sun) >= 1.0 - sun_cone) {
+                    radiance += throughput * (sun_radiance / sun_solid_angle)
+                        * mis_weight(bsdf.pdf, 1.0 / sun_solid_angle);
+                }
             }
             break;
         }

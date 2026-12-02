@@ -1,57 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use mengervibes::legacy_preset::{self, *};
+
 mod about;
 mod adaptive_viewport;
 mod denoise;
 mod viewport_denoise;
 mod export;
+#[cfg(windows)]
+mod file_dialog;
 mod camera_effects;
+mod color_management;
+mod cpu_render;
+mod cpu_viewport;
 mod history;
 mod hdri;
+mod graph_workspace;
+mod graph_render;
+mod gpu_render;
+mod desktop_renderer;
 mod preset_gallery;
+mod render_cli;
 mod startup;
 mod pixel_sampling;
 mod intelligent_sampling;
 mod noise_sampling;
+mod numeric_wheel;
 #[cfg(test)]
 mod sampling_benchmark;
 use camera_effects::CameraEffects;
+use desktop_renderer::Renderer;
+use gpu_render::GpuViewport;
 use std::{collections::HashSet, sync::Arc, time::{Duration, Instant}};
 use winit::{application::ApplicationHandler, event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent}, event_loop::{ActiveEventLoop, EventLoop, ControlFlow}, keyboard::{KeyCode, PhysicalKey}, window::{Window, WindowId}};
 
 const APP_NAME: &str = "MengerVibes";
-const MAX_MUTATIONS: usize = 8;
-const EXTRA_MUTATION_UNIFORMS: usize = 20;
-const MUTATION_PRESET_FIELDS: usize = 28;
-const BASE_PRESET_FIELDS: usize = 103;
-const LIGHTING_UNIFORM_OFFSET: usize = 100 + MAX_MUTATIONS * EXTRA_MUTATION_UNIFORMS;
-const PATH_UNIFORM_OFFSET: usize = LIGHTING_UNIFORM_OFFSET + 4;
-const SURFACE_UNIFORM_OFFSET: usize = PATH_UNIFORM_OFFSET + 8;
-const SIERPINSKI_UNIFORM_OFFSET: usize = SURFACE_UNIFORM_OFFSET + 8;
-const ORBIT_DEPTH_UNIFORM_OFFSET: usize = SIERPINSKI_UNIFORM_OFFSET + 4;
-const FOUR_BRANCH_UNIFORM_OFFSET: usize = ORBIT_DEPTH_UNIFORM_OFFSET + 4;
-const FULL_PRECISION_PREVIEW_UNIFORM: usize = FOUR_BRANCH_UNIFORM_OFFSET + 5;
-const PIXEL_SAMPLING_UNIFORM: usize = FOUR_BRANCH_UNIFORM_OFFSET + 6;
-const NAVIGATION_SAMPLE_UNIFORM: usize = FOUR_BRANCH_UNIFORM_OFFSET + 7;
-const NOISE_SAMPLING_UNIFORM: usize = FOUR_BRANCH_UNIFORM_OFFSET + 8;
-const BOKEH_UNIFORM_OFFSET: usize = NOISE_SAMPLING_UNIFORM + 1;
-const CAMERA_UNIFORM_FLOATS: usize = NOISE_SAMPLING_UNIFORM + 4;
+use mengervibes::render_engine::camera::*;
 const CAMERA_UNIFORM_BYTES: u64 = (CAMERA_UNIFORM_FLOATS * std::mem::size_of::<f32>()) as u64;
 const CONTRAST_RANGE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
-const AO_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=4.0;
-const CONTROLS_MIN_WIDTH: f32 = 315.0;
-const CASCADE_PRESET_FIELDS: usize = BASE_PRESET_FIELDS + 1 + (MAX_MUTATIONS - 1) * MUTATION_PRESET_FIELDS;
-const PRESET_LIGHT_FLAGS: usize = CASCADE_PRESET_FIELDS + 2;
-const PRESET_ENVIRONMENT_FIELDS: usize = PRESET_LIGHT_FLAGS + 2;
-const PRESET_PATH_FIELDS: usize = PRESET_ENVIRONMENT_FIELDS + 4;
-const PRESET_MOVING_SAMPLES: usize = PRESET_PATH_FIELDS + 6;
-const PRESET_MOVING_BOUNCES: usize = PRESET_MOVING_SAMPLES + 1;
-const PRESET_SURFACE_FIELDS: usize = PRESET_MOVING_BOUNCES + 1;
-const PRESET_PRINCIPLED_FIELDS: usize = PRESET_SURFACE_FIELDS + 5;
-const PRESET_MATCAP_FIELDS: usize = PRESET_PRINCIPLED_FIELDS + 16;
-const PRESET_SIERPINSKI_FIELDS: usize = PRESET_MATCAP_FIELDS + 12;
-const PRESET_ORBIT_DEPTH_FIELDS: usize = PRESET_SIERPINSKI_FIELDS + 1 + MAX_MUTATIONS;
-const PRESET_FOUR_BRANCH_FIELDS: usize = PRESET_ORBIT_DEPTH_FIELDS + 4 * (1 + MAX_MUTATIONS);
-const PRESET_BOKEH_FIELDS: usize = PRESET_FOUR_BRANCH_FIELDS + 4 * (1 + MAX_MUTATIONS);
-const PRESET_VALUE_COUNT: usize = PRESET_BOKEH_FIELDS + 2;
+const AO_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=10.0;
+const AO_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 0.000001..=2.0;
 const MAX_FORMULA_DEPTH: u32 = 14;
 const LIGHT_ANGULAR_RADIUS: std::ops::RangeInclusive<f32> = 0.0..=45.0;
 const DEFAULT_VIEWPORT_SAMPLES: u32 = 16;
@@ -59,20 +47,17 @@ const STARTING_FOCAL_MM: f32 = 60.0;
 const MOVING_SAMPLE_COUNTS: [u32; 3] = [1, 2, 4];
 const MOVING_SAMPLES_UNIFORM: usize = PATH_UNIFORM_OFFSET + 6;
 const MOVING_BOUNCES_UNIFORM: usize = PATH_UNIFORM_OFFSET + 7;
-const DEFAULT_BACKGROUND: [f32; 3] = [0.015, 0.02, 0.04];
 const DETAIL_QUALITY: std::ops::RangeInclusive<f32> = 0.5..=8.0;
 const SMOOTHNESS: std::ops::RangeInclusive<f32> = 0.0..=0.2;
 const SMOOTHNESS_KEY_FLOOR: f32 = 0.000020;
-const FRACTAL_SHADER: &str = concat!(include_str!("contrast.wgsl"), "\n", include_str!("fractal.wgsl"), "\n",
+const FRACTAL_SHADER: &str = concat!(include_str!("contrast.wgsl"), "\n", include_str!("fractal_kernels.wgsl"), "\n", include_str!("fractal.wgsl"), "\n",
     include_str!("path_tracer.wgsl"), "\n", include_str!("pixel_sampling.wgsl"), "\n", include_str!("intelligent_sampling.wgsl"), "\n",
     include_str!("noise_sampling.wgsl"));
 const COMPOSITE_SHADER: &str = concat!(include_str!("contrast.wgsl"), "\n", include_str!("composite.wgsl"));
 const REFINE_TILE_WIDTH: u32 = 256;
 const REFINE_TILE_HEIGHT: u32 = 128;
-const MAX_REFINE_TILES_PER_FRAME: u32 = 4;
 const STANDARD_MATERIAL: u32 = 4;
 const DIFFUSE_GRAY_MATERIAL: u32 = 10;
-const MATCAP_MATERIAL: u32 = 11;
 const MATERIALS: [(u32, &str); 3] = [
     (DIFFUSE_GRAY_MATERIAL, "Diffuse"),
     (STANDARD_MATERIAL, "Standard"),
@@ -84,7 +69,7 @@ const MATCAP_STYLES: [(u32, &str); 9] = [
 ];
 const DIFFUSE_DEFAULTS: [f32; 5] = [0.50, 0.50, 0.50, 1.0, 0.0];
 // Older presets that predate editable materials still need their original base parameters.
-const LEGACY_MATERIAL_DEFAULTS: [[f32; 5]; 11] = [
+const LEGACY_MATERIAL_DEFAULTS: [[f32; 5]; LEGACY_MATERIAL_COUNT] = [
     // Base RGB, roughness, metallic.
     [0.18, 0.48, 0.62, 0.5, 0.0],
     [0.55, 0.61, 0.69, 0.3, 0.0],
@@ -99,6 +84,7 @@ const LEGACY_MATERIAL_DEFAULTS: [[f32; 5]; 11] = [
     DIFFUSE_DEFAULTS,
 ];
 
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MatcapMaterial {
     style: u32,
     rotation: f32,
@@ -138,6 +124,7 @@ impl MatcapMaterial {
     }
 }
 
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SurfaceFinish {
     ior: f32,
     specular: f32,
@@ -172,488 +159,9 @@ impl SurfaceFinish {
         }
     }
 }
-const HDRI_ENVIRONMENT: usize = 10;
 const ENVIRONMENT_NAMES: [&str; HDRI_ENVIRONMENT + 1] = ["Uniform", "Studio", "Pearl", "Copper", "Nebula", "Gold", "Steel", "Clay", "Jade", "Aurora", "HDRI"];
 
-struct Renderer {
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    camera_bind: wgpu::BindGroup,
-    focus_pipeline: wgpu::RenderPipeline,
-    focus_bind: wgpu::BindGroup,
-    progress_pipeline: wgpu::RenderPipeline,
-    camera_layout: wgpu::BindGroupLayout,
-    blue_noise: wgpu::TextureView,
-    fallback_environment: hdri::Environment,
-    environment_view: Option<hdri::Environment>,
-    composite_pipeline: wgpu::RenderPipeline,
-    accumulation: wgpu::Texture,
-    composite_bind: wgpu::BindGroup,
-    preview: wgpu::Texture,
-    preview_bind: wgpu::BindGroup,
-    preview_dimensions: Option<[f32; 2]>,
-    viewport_in_flight: Option<adaptive_viewport::InFlight>,
-    poll_redraw: bool,
-    viewport_timing: Option<adaptive_viewport::GpuTiming>,
-    noise_pipelines: Arc<std::sync::OnceLock<noise_sampling::Pipelines>>,
-    noise_compiling: [bool; 2],
-    noise_buffers: Option<noise_sampling::Buffers>,
-    noise_plan: Option<noise_sampling::Plan>,
-    noise_pending: Option<noise_sampling::Readback>,
-    noise_remaining: Option<u32>,
-    noise_tiles: Option<noise_sampling::ActiveTiles>,
-    viewport_denoise: viewport_denoise::ViewportDenoise,
-    intelligent_sampling: intelligent_sampling::IntelligentSampling,
-    frame_submitted: bool,
-    egui_renderer: egui_wgpu::Renderer,
-    export_pipelines: Arc<std::sync::OnceLock<export::Pipelines>>,
-}
-
-impl Renderer {
-    async fn new(
-        instance: wgpu::Instance,
-        surface: wgpu::Surface<'static>,
-        size: winit::dpi::PhysicalSize<u32>,
-        stage: impl Fn(&'static str),
-    ) -> Result<Self, String> {
-        stage("Selecting a graphics adapter");
-        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }).await.ok_or("No compatible GPU found")?;
-        println!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
-        stage("Preparing the graphics device");
-        let required_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { required_features, ..Default::default() }, None).await
-            .map_err(|error| format!("GPU device: {error}"))?;
-        let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("The GPU does not support the window surface")?;
-        config.desired_maximum_frame_latency = 1;
-        if surface.get_capabilities(&adapter).usages.contains(wgpu::TextureUsages::COPY_SRC) {
-            config.usage |= wgpu::TextureUsages::COPY_SRC;
-        }
-        surface.configure(&device, &config);
-        stage("Compiling the viewport shader");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Mandelbulb"),
-            source: wgpu::ShaderSource::Wgsl(FRACTAL_SHADER.into()),
-        });
-        let camera_layout = hdri::layout(&device, false);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Viewport camera and HDRI"), bind_group_layouts: &[&camera_layout], push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Fractal pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(config.format.into())] }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Camera"), size: CAMERA_UNIFORM_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let fallback_environment = hdri::upload(&device, &queue, 1, 1, &[0.0; 3]);
-        let blue_noise = pixel_sampling::blue_noise_view(&device, &queue);
-        let camera_bind = hdri::bind(&device, &camera_layout, &camera_buffer, &fallback_environment, &blue_noise);
-        stage("Compiling focus and progressive shaders");
-        let (focus_pipeline, focus_bind) = Self::create_focus_pipeline(&device, &shader, &camera_buffer, &fallback_environment, &blue_noise);
-        let progress_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Progressive fractal"), layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_progress"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add },
-                    alpha: wgpu::BlendComponent::REPLACE,
-                }), write_mask: wgpu::ColorWrites::ALL,
-            })] }),
-            primitive: wgpu::PrimitiveState::default(), depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview: None, cache: None,
-        });
-        stage("Preparing display and controls");
-        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Progressive composite"), source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
-        });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Progressive display"), layout: None,
-            vertex: wgpu::VertexState { module: &composite_shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &composite_shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(config.format.into())] }),
-            primitive: wgpu::PrimitiveState::default(), depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview: None, cache: None,
-        });
-        let (accumulation, composite_bind) = Self::create_accumulation(&device, &composite_pipeline, &camera_buffer, config.width, config.height);
-        let (preview, preview_bind) = Self::create_accumulation(&device, &composite_pipeline, &camera_buffer, config.width, config.height);
-        let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, None, 1, false);
-        let viewport_timing = required_features.contains(wgpu::Features::TIMESTAMP_QUERY)
-            .then(|| adaptive_viewport::GpuTiming::new(&device, &queue));
-        Ok(Self { surface, device, queue, config, pipeline, camera_buffer, camera_bind, focus_pipeline, focus_bind,
-            progress_pipeline, camera_layout, blue_noise, fallback_environment, environment_view: None, composite_pipeline, accumulation,
-            composite_bind, preview, preview_bind, preview_dimensions: None, viewport_denoise: Default::default(),
-            intelligent_sampling: Default::default(), frame_submitted: false, egui_renderer,
-            viewport_in_flight: None, poll_redraw: false, viewport_timing, export_pipelines: Arc::default(),
-            noise_pipelines: Arc::default(), noise_compiling: [false; 2], noise_buffers: None,
-            noise_plan: None, noise_pending: None, noise_remaining: None, noise_tiles: None })
-    }
-
-    fn set_environment(&mut self, view: Option<&hdri::Environment>) {
-        if self.environment_view.as_ref() == view { return; }
-        self.environment_view = view.cloned();
-        self.camera_bind = hdri::bind(&self.device, &self.camera_layout, &self.camera_buffer,
-            view.unwrap_or(&self.fallback_environment), &self.blue_noise);
-    }
-
-    fn create_focus_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, camera_buffer: &wgpu::Buffer, environment: &hdri::Environment, blue_noise: &wgpu::TextureView) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
-        let camera_layout = hdri::layout(device, false);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Focus camera"), bind_group_layouts: &[&camera_layout], push_constant_ranges: &[],
-        });
-        let focus_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Pick focus distance"), layout: Some(&layout),
-            vertex: wgpu::VertexState { module: shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some("fs_focus"), compilation_options: Default::default(), targets: &[Some(wgpu::TextureFormat::R32Float.into())] }),
-            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview: None, cache: None,
-        });
-        let focus_bind = hdri::bind(device, &camera_layout, camera_buffer, environment, blue_noise);
-        (focus_pipeline, focus_bind)
-    }
-
-    fn pick_focus(
-        device: &wgpu::Device, queue: &wgpu::Queue, camera_buffer: &wgpu::Buffer,
-        pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup,
-        mut uniforms: [f32; CAMERA_UNIFORM_FLOATS], point: [f32; 2],
-    ) -> Option<f32> {
-        uniforms[36..38].copy_from_slice(&point);
-        let bytes: Vec<_> = uniforms.iter().flat_map(|value| value.to_ne_bytes()).collect();
-        queue.write_buffer(camera_buffer, 0, &bytes);
-        let size = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Focus depth"), size, mip_level_count: 1, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Focus depth readback"), size: 4, mapped_at_creation: false,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        });
-        let view = texture.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Focus depth"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: Default::default() },
-            size,
-        );
-        let submission = queue.submit(Some(encoder.finish()));
-        let slice = buffer.slice(..);
-        let (send, receive) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| { let _ = send.send(result); });
-        let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
-        receive.try_recv().ok()?.ok()?;
-        let mapped = slice.get_mapped_range();
-        let depth = f32::from_ne_bytes(mapped[..4].try_into().ok()?);
-        (depth.is_finite() && depth > 0.0).then(|| depth.clamp(0.0001, 30.0))
-    }
-
-    fn create_accumulation(device: &wgpu::Device, pipeline: &wgpu::RenderPipeline, camera: &wgpu::Buffer, width: u32, height: u32) -> (wgpu::Texture, wgpu::BindGroup) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Accumulated samples"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
-        });
-        let bind = Self::bind_composite(device, pipeline, camera, &texture);
-        (texture, bind)
-    }
-
-    fn bind_composite(device: &wgpu::Device, pipeline: &wgpu::RenderPipeline, camera: &wgpu::Buffer, texture: &wgpu::Texture) -> wgpu::BindGroup {
-        let view = texture.create_view(&Default::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Accumulated samples"), layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: camera.as_entire_binding() },
-            ],
-        })
-    }
-
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 { return; }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
-        (self.accumulation, self.composite_bind) = Self::create_accumulation(&self.device, &self.composite_pipeline, &self.camera_buffer, width, height);
-        (self.preview, self.preview_bind) = Self::create_accumulation(&self.device, &self.composite_pipeline, &self.camera_buffer, width, height);
-        self.preview_dimensions = None;
-        self.viewport_denoise.resize();
-        self.intelligent_sampling.invalidate_view();
-        self.noise_buffers = None;
-        self.noise_pending = None;
-        self.noise_remaining = None;
-        self.noise_tiles = None;
-    }
-
-    fn poll_viewport_denoise(&mut self) {
-        self.viewport_denoise.poll(&self.device, &self.queue, &self.composite_pipeline, &self.camera_buffer, self.accumulation.size());
-    }
-
-    fn prepare_intelligent_sampling(&mut self, denoise: bool, wake: impl FnOnce() + Send + 'static) -> bool {
-        self.intelligent_sampling.request(&self.device, &self.camera_layout, &self.camera_buffer, &self.accumulation, denoise, wake)
-    }
-
-    fn prepare_noise_sampling(&mut self, denoise: bool, window: Arc<Window>) -> bool {
-        if self.noise_pipelines.get().is_some_and(|pipelines| pipelines.ready(denoise)) { return true; }
-        let requested = &mut self.noise_compiling[usize::from(denoise)];
-        if !*requested {
-            *requested = true;
-            let pipelines = self.noise_pipelines.clone();
-            let device = self.device.clone();
-            let camera = self.camera_layout.clone();
-            std::thread::spawn(move || {
-                pipelines.get_or_init(|| noise_sampling::Pipelines::new(&device, false)).sample_pipeline(&device, &camera, denoise);
-                window.request_redraw();
-            });
-        }
-        false
-    }
-
-    fn poll_noise_sampling(&mut self) {
-        if let Some(pending) = &self.noise_pending {
-            let _ = self.device.poll(wgpu::Maintain::Poll);
-            if let Some(result) = pending.poll() {
-                self.noise_pending = None;
-                if let Some((remaining, tiles)) = result {
-                    self.noise_remaining = Some(remaining);
-                    self.noise_tiles = Some(tiles);
-                }
-            }
-        }
-    }
-
-    fn poll_viewport_work(&mut self) -> Option<Option<adaptive_viewport::PassStats>> {
-        let pending = self.viewport_in_flight.as_ref()?;
-        let _ = self.device.poll(wgpu::Maintain::Poll);
-        let result = pending.poll(self.viewport_timing.as_ref())?;
-        self.viewport_in_flight = None;
-        Some(result)
-    }
-
-    fn render(&mut self, mut data: [f32; CAMERA_UNIFORM_FLOATS], progress: Option<u32>, advance: bool, refine_tiles: Option<std::ops::Range<u32>>, render_size: [u32; 2], gui: egui::FullOutput, ctx: &egui::Context, capture: bool, adaptive: bool, preview_work: Option<adaptive_viewport::PreviewWork>) -> Option<Result<image::RgbaImage, String>> {
-        self.frame_submitted = false;
-        let full_size = [self.config.width, self.config.height];
-        let preview_size = (render_size != full_size || preview_work.is_some()).then(|| render_size.map(|side| side as f32));
-        if let Some([width, height]) = preview_size {
-            if preview_work.is_some() {
-                data[FULL_PRECISION_PREVIEW_UNIFORM] = self.config.height as f32;
-            } else {
-                data[10] *= height / self.config.height as f32;
-            }
-            data[53] = width;
-        }
-        let [columns, rows] = noise_sampling::viewport_tile_grid(render_size);
-        let active_tiles = self.noise_tiles.as_ref().filter(|_| self.noise_plan.is_some());
-        let tile_count = active_tiles.map_or(columns * rows, noise_sampling::ActiveTiles::len);
-        let sample_incomplete = refine_tiles.as_ref().is_some_and(|tiles| tiles.end < tile_count);
-        let needs_cached_preview = progress == Some(0) && sample_incomplete;
-        let cached_preview = needs_cached_preview.then_some(self.preview_dimensions).flatten();
-        // Composite dimensions are separate from the tracing controls. This
-        // keeps the cached preview available while the first sample renders.
-        let display_size = cached_preview.or(preview_size).unwrap_or([0.0; 2]);
-        data[54] = preview_size.map_or(0.0, |size| size[1]);
-        data[55] = display_size[0];
-        data[83] = display_size[1];
-        data[NOISE_SAMPLING_UNIFORM] = full_size[0] as f32;
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        self.queue.write_buffer(&self.camera_buffer, 0, &bytes);
-        let frame = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                return capture.then(|| Err("Surface unavailable; try saving again".into()));
-            }
-            Err(error) => { eprintln!("Surface: {error}"); return capture.then(|| Err(format!("Surface: {error}"))); }
-        };
-        let view = frame.texture.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let timing = self.viewport_timing.as_ref().filter(|_| preview_work.is_some());
-        let mut convergence = None;
-        if advance || (progress.is_none() && preview_size.is_some()) {
-            let index = progress.unwrap_or(0);
-            let first_tile = refine_tiles.as_ref().is_none_or(|tiles| tiles.start == 0);
-            let target = if progress.is_some() { &self.accumulation } else { &self.preview };
-            let accumulation_view = target.create_view(&Default::default());
-            let denoise_guides = advance && self.viewport_denoise.prepare(&self.device, &self.camera_layout, target.size());
-            let noise = self.noise_plan.filter(|_| advance).zip(self.noise_pipelines.get()).map(|(plan, pipelines)| {
-                let buffers = self.noise_buffers.get_or_insert_with(|| noise_sampling::Buffers::new(&self.device, pipelines, target));
-                if index == 0 && first_tile { buffers.reset(&mut encoder); }
-                (plan, pipelines, buffers)
-            });
-            let guided_sampling = advance && self.intelligent_sampling.enabled;
-            let ray_guides = self.intelligent_sampling.resources().filter(|_| guided_sampling && index != 1);
-            let guide_views = self.viewport_denoise.guides.as_ref().filter(|_| denoise_guides)
-                .map(|guides| guides.each_ref().map(|texture| texture.create_view(&Default::default())));
-            let load = if index == 0 && first_tile { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
-            let attachment = |view| Some(wgpu::RenderPassColorAttachment {
-                view, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            });
-            let mut attachments = vec![attachment(&accumulation_view)];
-            if let Some((_, _, buffers)) = &noise { attachments.push(attachment(&buffers.half_view)); }
-            if let Some(guides) = ray_guides.filter(|_| index == 0) { attachments.push(attachment(guides.geometry())); }
-            if let Some(views) = &guide_views { attachments.extend(views.iter().map(attachment)); }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Render viewport sample"), color_attachments: &attachments,
-                depth_stencil_attachment: None, timestamp_writes: timing.map(adaptive_viewport::GpuTiming::writes), occlusion_query_set: None,
-            });
-            if let Some((_, pipelines, buffers)) = &noise {
-                pass.set_pipeline(pipelines.sample_pipeline(&self.device, &self.camera_layout, denoise_guides));
-                pass.set_bind_group(1, &buffers.mask_bind, &[]);
-            } else if let Some(guides) = ray_guides {
-                guides.bind(&mut pass, index == 0, denoise_guides);
-            } else {
-                let pipeline = self.viewport_denoise.pipeline.as_ref().filter(|_| denoise_guides).unwrap_or(&self.progress_pipeline);
-                pass.set_pipeline(pipeline);
-            }
-            pass.set_bind_group(0, &self.camera_bind, &[]);
-            let weight = 1.0 / (index + 1) as f64;
-            pass.set_blend_constant(wgpu::Color { r: weight, g: weight, b: weight, a: 1.0 });
-            // The still preview starts with a fresh sample after interaction.
-            if let Some([width, height]) = preview_size {
-                pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
-            }
-            if let Some(tiles) = refine_tiles.or_else(|| active_tiles.filter(|_| advance).map(|tiles| 0..tiles.len())) {
-                for index in tiles {
-                    let tile = active_tiles.map_or(index, |tiles| tiles.tile(index));
-                    let x = (tile % columns) * REFINE_TILE_WIDTH;
-                    let y = (tile / columns) * REFINE_TILE_HEIGHT;
-                    pass.set_scissor_rect(x, y, REFINE_TILE_WIDTH.min(render_size[0] - x), REFINE_TILE_HEIGHT.min(render_size[1] - y));
-                    pass.draw(0..3, 0..1);
-                }
-            } else {
-                pass.draw(0..3, 0..1);
-            }
-            drop(pass);
-            if let Some((plan, pipelines, buffers)) = noise {
-                if !sample_incomplete && index + 1 == plan.next_check(index) {
-                    convergence = Some(buffers.check(&self.device, &self.queue, &mut encoder, pipelines, render_size, plan, index + 1));
-                }
-            }
-            if guided_sampling && !sample_incomplete {
-                if let Some(guides) = ray_guides.filter(|_| index == 0) {
-                    guides.save_first_sample(&mut encoder, target, render_size);
-                } else if index == 1 {
-                    if let Some(guides) = self.intelligent_sampling.resources() {
-                        guides.allocate(&mut encoder, render_size);
-                    }
-                }
-            }
-        }
-        if let Some(timing) = timing { timing.resolve(&mut encoder, &self.device, &self.preview, &self.camera_buffer); }
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Fractal"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
-            });
-            if progress.is_some() || preview_size.is_some() {
-                pass.set_pipeline(&self.composite_pipeline);
-                let bind = if cached_preview.is_some() || progress.is_none() {
-                    &self.preview_bind
-                } else {
-                    self.viewport_denoise.display.as_ref().unwrap_or(&self.composite_bind)
-                };
-                pass.set_bind_group(0, bind, &[]);
-            } else {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.camera_bind, &[]);
-            }
-            pass.draw(0..3, 0..1);
-        }
-        let row_size = self.config.width * 4;
-        let padded_row = row_size.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let capture_buffer = if capture && self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Preset thumbnail"), size: u64::from(padded_row) * u64::from(self.config.height),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
-            });
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo { texture: &frame.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(self.config.height) } },
-                wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
-            );
-            Some(buffer)
-        } else { None };
-        let jobs = ctx.tessellate(gui.shapes, gui.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.config.width, self.config.height], pixels_per_point: gui.pixels_per_point };
-        for (id, delta) in &gui.textures_delta.set { self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta); }
-        let buffers = self.egui_renderer.update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("Interface"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })], depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None });
-            self.egui_renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
-        }
-        self.queue.submit(buffers.into_iter().chain(Some(encoder.finish())));
-        if let Some(buffer) = convergence { self.noise_pending = Some(noise_sampling::Readback::new(buffer)); }
-        if adaptive {
-            self.viewport_in_flight = Some(adaptive_viewport::InFlight::submit(&self.queue, timing, preview_work));
-        }
-        self.frame_submitted = true;
-        if progress.is_none() {
-            self.preview_dimensions = preview_size;
-        }
-        for id in &gui.textures_delta.free { self.egui_renderer.free_texture(id); }
-        frame.present();
-        if let Some(samples) = progress.filter(|_| cached_preview.is_none() && self.viewport_denoise.display.is_some()) {
-            let completed_sample = advance && !sample_incomplete;
-            self.viewport_denoise.record_presentation(samples + u32::from(completed_sample));
-        }
-        if !capture { return None; }
-        let Some(buffer) = capture_buffer else { return Some(Err("Screenshot is not supported by this graphics surface".into())); };
-        let slice = buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| { let _ = sender.send(result); });
-        let _ = self.device.poll(wgpu::Maintain::Wait);
-        if let Err(error) = receiver.recv().map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
-            return Some(Err(error));
-        }
-        let mapped = slice.get_mapped_range();
-        let mut rgba = Vec::with_capacity((row_size * self.config.height) as usize);
-        for row in mapped.chunks(padded_row as usize).take(self.config.height as usize) {
-            rgba.extend_from_slice(&row[..row_size as usize]);
-        }
-        drop(mapped);
-        buffer.unmap();
-        if matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
-            for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
-        } else if !matches!(self.config.format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb) {
-            return Some(Err(format!("Unsupported screenshot format: {:?}", self.config.format)));
-        }
-        Some(image::RgbaImage::from_raw(self.config.width, self.config.height, rgba).ok_or_else(|| "Invalid screenshot dimensions".to_string()))
-    }
-}
-
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Lighting {
     color: [f32; 3],
     roughness: f32,
@@ -754,21 +262,6 @@ impl FourBranchParameters {
     const SPREAD: std::ops::RangeInclusive<f32> = 0.72..=1.35;
     const TWIST: std::ops::RangeInclusive<f32> = -90.0..=90.0;
 
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_label("Depth").selected_text(self.depth.to_string()).show_ui(ui, |ui| {
-            for depth in 0..=Self::MAX_DEPTH {
-                ui.selectable_value(&mut self.depth, depth, depth.to_string());
-            }
-        }).response.on_hover_text("Depth 0 shows the four original arms.");
-        precision_slider(ui, &mut self.thickness, Self::THICKNESS, "Thickness", false, false);
-        precision_slider(ui, &mut self.spread, Self::SPREAD, "Spread", false, false);
-        precision_slider(ui, &mut self.twist, Self::TWIST, "Twist", false, true)
-            .on_hover_text("Twist the smaller copies around their arms. The direction alternates at each level.");
-        if ui.button("Reset Four-Branch Knot parameters").clicked() {
-            *self = Self::default();
-        }
-    }
-
     fn values(self) -> [f32; 4] { [self.depth as f32, self.thickness, self.spread, self.twist] }
 
     fn uniforms(self) -> [f32; 5] {
@@ -799,17 +292,6 @@ impl Default for SierpinskiParameters {
 impl SierpinskiParameters {
     const MAX_DEPTH: u32 = MAX_FORMULA_DEPTH;
 
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_label("Depth").selected_text(self.depth.to_string()).show_ui(ui, |ui| {
-            for depth in 0..=Self::MAX_DEPTH {
-                ui.selectable_value(&mut self.depth, depth, depth.to_string());
-            }
-        }).response.on_hover_text("Depth 0 shows the solid tetrahedron. Each level keeps four corner copies.");
-        if ui.button("Reset Sierpinski parameters").clicked() {
-            *self = Self::default();
-        }
-    }
-
     fn from_preset(depth: Option<&f32>) -> Self {
         Self { depth: depth.map_or(Self::default().depth, |depth| (*depth as u32).min(Self::MAX_DEPTH)) }
     }
@@ -833,19 +315,6 @@ impl OrbitDepths {
             Fractal::AmazingSurface => Some(2),
             Fractal::PseudoKleinian => Some(3),
             _ => None,
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, formula: Fractal) {
-        if let Some(index) = Self::index(formula) {
-            ui.add(egui::Slider::new(&mut self.0[index], Self::RANGE).text("Base depth"))
-                .on_hover_text("Sets the base detail. Close surfaces can use extra iterations.");
-        }
-    }
-
-    fn reset(&mut self, formula: Fractal) {
-        if let Some(index) = Self::index(formula) {
-            self.0[index] = Self::DEFAULT;
         }
     }
 
@@ -883,38 +352,6 @@ impl FoldParameters {
     const KIFS_RANGES: [std::ops::RangeInclusive<f32>; 4] = [2.0..=MAX_FORMULA_DEPTH as f32, 2.0..=3.5, -180.0..=180.0, 0.3..=1.5];
     const SURFACE_RANGES: [std::ops::RangeInclusive<f32>; 4] = [-3.0..=-1.2, 0.25..=2.0, 0.2..=0.95, -0.2..=0.2];
     const KLEINIAN_RANGES: [std::ops::RangeInclusive<f32>; 4] = [0.2..=1.5, 0.35..=2.0, 0.02..=0.4, -0.5..=0.5];
-
-    fn ui(&mut self, ui: &mut egui::Ui, formula: Fractal) -> bool {
-        let default = Self::default();
-        match formula {
-            Fractal::Kifs => {
-                ui.add(egui::Slider::new(&mut self.kifs[0], Self::KIFS_RANGES[0].clone()).step_by(1.0).text("Depth"));
-                precision_slider(ui, &mut self.kifs[1], Self::KIFS_RANGES[1].clone(), "Scale", false, false);
-                precision_slider(ui, &mut self.kifs[2], Self::KIFS_RANGES[2].clone(), "Fold rotation Y", false, true);
-                precision_slider(ui, &mut self.kifs[3], Self::KIFS_RANGES[3].clone(), "Seed radius", false, false);
-                let reset = ui.button("Reset KIFS parameters").clicked();
-                if reset { self.kifs = default.kifs; }
-                reset
-            }
-            Fractal::AmazingSurface => {
-                for (i, label) in ["Scale", "Fold limit", "Inner radius", "Scale variation"].into_iter().enumerate() {
-                    precision_slider(ui, &mut self.amazing_surface[i], Self::SURFACE_RANGES[i].clone(), label, false, false);
-                }
-                let reset = ui.button("Reset Amazing Surface parameters").clicked();
-                if reset { self.amazing_surface = default.amazing_surface; }
-                reset
-            }
-            Fractal::PseudoKleinian => {
-                for (i, label) in ["Fold limit", "Inversion radius", "Wall thickness", "Offset Z"].into_iter().enumerate() {
-                    precision_slider(ui, &mut self.pseudo_kleinian[i], Self::KLEINIAN_RANGES[i].clone(), label, false, false);
-                }
-                let reset = ui.button("Reset Pseudo-Kleinian parameters").clicked();
-                if reset { self.pseudo_kleinian = default.pseudo_kleinian; }
-                reset
-            }
-            _ => unreachable!("formula has a separate parameter panel"),
-        }
-    }
 
     fn values(&self) -> [f32; 12] {
         let [depth, scale, rotation, radius] = self.kifs;
@@ -973,27 +410,9 @@ impl Default for MengerParameters {
 }
 
 impl MengerParameters {
-    const DEPTH: std::ops::RangeInclusive<u32> = 1..=MAX_FORMULA_DEPTH;
+    const DEPTH: std::ops::RangeInclusive<u32> = 1..=mengervibes::math_graph::MAX_MENGER_DEPTH;
     const TUNNEL_WIDTH: std::ops::RangeInclusive<f32> = 0.6..=1.4;
     const ROTATION: std::ops::RangeInclusive<f32> = -360.0..=360.0;
-
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_label("Depth").selected_text(self.depth.to_string()).show_ui(ui, |ui| {
-            for depth in Self::DEPTH {
-                ui.selectable_value(&mut self.depth, depth, depth.to_string());
-            }
-        });
-        precision_slider(ui, &mut self.tunnel_width, Self::TUNNEL_WIDTH, "Tunnel width", false, false)
-            .on_hover_text("1.0 gives the classic width of one third of a cell.");
-        ui.label("Rotation per level")
-            .on_hover_text("Rotates each finer tunnel grid, applying X, then Y, then Z.");
-        for (angle, axis) in self.rotation.iter_mut().zip(["X", "Y", "Z"]) {
-            precision_slider(ui, angle, Self::ROTATION, axis, false, true);
-        }
-        if ui.button("Reset Menger parameters").clicked() {
-            *self = Self::default();
-        }
-    }
 
     fn values(&self) -> [f32; 5] {
         let [x, y, z] = self.rotation;
@@ -1051,22 +470,6 @@ impl MandelboxParameters {
     const MIN_OUTER_RADIUS: f32 = 0.5;
     const MAX_OUTER_RADIUS: f32 = 1.5;
 
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        precision_slider(ui, &mut self.scale, Self::SCALE, "Scale", false, false)
-            .on_hover_text("Changes the size ratio between successive levels of the fractal.");
-        precision_slider(ui, &mut self.fold_limit, Self::FOLD_LIMIT, "Box fold limit", false, false)
-            .on_hover_text("Sets how far from the center the box fold starts.");
-        precision_slider(ui, &mut self.inner_radius, Self::MIN_INNER_RADIUS..=self.outer_radius, "Inner radius", false, false)
-            .on_hover_text("Sets the inner boundary of the sphere fold.");
-        precision_slider(ui, &mut self.outer_radius, self.inner_radius.max(Self::MIN_OUTER_RADIUS)..=Self::MAX_OUTER_RADIUS, "Outer radius", false, false)
-            .on_hover_text("Sets the outer boundary of the sphere fold.");
-        let reset = ui.button("Reset Mandelbox parameters").clicked();
-        if reset {
-            *self = Self::default();
-        }
-        reset
-    }
-
     fn values(&self) -> [f32; 4] {
         [self.scale, self.fold_limit, self.inner_radius, self.outer_radius]
     }
@@ -1102,15 +505,6 @@ impl MandelbulbParameters {
     const POLAR_OFFSET: std::ops::RangeInclusive<f32> = -1.5..=1.5;
     const AZIMUTH_TWIST: std::ops::RangeInclusive<f32> = -4.0..=4.0;
     const SEED_OFFSET: std::ops::RangeInclusive<f32> = -1.0..=1.0;
-
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        precision_slider(ui, &mut self.polar_offset, Self::POLAR_OFFSET, "Polar offset", false, false)
-            .on_hover_text("Shifts the latitude of each spherical fold.");
-        precision_slider(ui, &mut self.azimuth_twist, Self::AZIMUTH_TWIST, "Azimuth twist", false, false)
-            .on_hover_text("Twists each fold by an amount that grows with its distance from the center.");
-        precision_slider(ui, &mut self.seed_offset, Self::SEED_OFFSET, "Seed offset X", false, false)
-            .on_hover_text("Changes the seed added at each iteration, breaking left-right symmetry.");
-    }
 
     fn values(&self) -> [f32; 3] {
         [self.polar_offset, self.azimuth_twist, self.seed_offset]
@@ -1159,47 +553,6 @@ impl Default for MutationStage {
 impl MutationStage {
     fn selected(&self, base: Fractal) -> Option<Fractal> {
         self.formula.filter(|formula| *formula != base)
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, base: Fractal) {
-        let mut selected = self.selected(base);
-        let previous = selected;
-        egui::ComboBox::from_label("Mutation")
-            .selected_text(selected.map_or("None", Fractal::name))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut selected, None, "None");
-                for fractal in Fractal::ALL {
-                    if fractal != base {
-                        ui.selectable_value(&mut selected, Some(fractal), fractal.name());
-                    }
-                }
-            });
-        if selected != previous { self.formula = selected; }
-        if let Some(formula) = selected {
-            precision_slider(ui, &mut self.weight, 0.0..=1.0, "Weight", false, false)
-                .on_hover_text("Contribution relative to the base formula and the other active mutations.");
-            ui.collapsing("Mutation parameters", |ui| {
-                self.orbit_depths.ui(ui, formula);
-                let reset = match formula {
-                    Fractal::Mandelbox => self.box_parameters.ui(ui),
-                    Fractal::Mandelbulb => {
-                        precision_slider(ui, &mut self.bulb_power, 2.0..=23.0, "Power", false, false);
-                        self.bulb_parameters.ui(ui);
-                        let reset = ui.button("Reset mutation parameters").clicked();
-                        if reset {
-                            self.bulb_power = 8.0;
-                            self.bulb_parameters = MandelbulbParameters::default();
-                        }
-                        reset
-                    }
-                    Fractal::Menger => { self.menger_parameters.ui(ui); false }
-                    Fractal::Sierpinski => { self.sierpinski.ui(ui); false }
-                    Fractal::FourBranch => { self.four_branch.ui(ui); false }
-                    Fractal::Kifs | Fractal::AmazingSurface | Fractal::PseudoKleinian => self.fold_parameters.ui(ui, formula),
-                };
-                if reset { self.orbit_depths.reset(formula); }
-            });
-        }
     }
 
     fn values(&self) -> [f32; 16] {
@@ -1325,8 +678,11 @@ fn precision_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeIn
         slider = slider.smallest_positive(f64::from(log_floor)).smart_aim(false);
     }
     if degree_step { slider = slider.step_by(if shift { 0.1 } else { 1.0 }).fixed_decimals(1).suffix("°"); }
-    ui.add(slider)
+    let response = ui.add(slider);
+    let step = if degree_step { 1.0 } else { numeric_wheel::slider_step(f64::from(lo), f64::from(hi)) };
+    numeric_wheel::apply(ui, response, value, range, step)
 }
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Camera {
     position: [f32; 3],
     velocity: [f32; 3],
@@ -1368,16 +724,16 @@ impl Camera {
         self.roll + self.look_roll
     }
 
+    fn copy_pose_from(&mut self, view: &Self) {
+        self.position = view.position;
+        self.yaw = view.yaw;
+        self.pitch = view.pitch;
+        self.roll = view.roll;
+        self.look_roll = view.look_roll;
+    }
+
     fn basis(&self, roll: f32) -> [[f32; 3]; 3] {
-        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
-        let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
-        let forward = [sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch];
-        let base_right = [cos_yaw, 0.0, sin_yaw];
-        let base_up = [-sin_yaw * sin_pitch, cos_pitch, cos_yaw * sin_pitch];
-        let (sin_roll, cos_roll) = roll.sin_cos();
-        let right = std::array::from_fn(|i| base_right[i] * cos_roll + base_up[i] * sin_roll);
-        let up = std::array::from_fn(|i| base_up[i] * cos_roll - base_right[i] * sin_roll);
-        [forward, right, up]
+        basis(self.yaw, self.pitch, roll)
     }
 
     fn look(&mut self, dx: f32, dy: f32) {
@@ -1433,133 +789,145 @@ impl Camera {
 }
 fn flag(enabled: bool) -> f32 { f32::from(u8::from(enabled)) }
 
+/// Roboto (SIL OFL 1.1, `assets/fonts/Roboto-OFL.txt`) leads the proportional family; the egui
+/// default fonts stay behind it for the symbols and emoji Roboto does not cover.
+fn install_interface_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "Roboto".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Roboto-Regular.ttf"))),
+    );
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        family.insert(0, "Roboto".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn text_edit_is_focused(ctx: &egui::Context) -> bool {
     ctx.memory(|memory| memory.focused())
         .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
+#[cfg(windows)]
+fn cursor_in_window(window: &Window) -> Option<winit::dpi::PhysicalPosition<f64>> {
+    use windows_sys::Win32::{
+        Foundation::POINT, Graphics::Gdi::ScreenToClient, UI::WindowsAndMessaging::GetCursorPos,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: The window handle is live and both calls write to this stack-local POINT.
+    if unsafe { GetCursorPos(&mut point) == 0 || ScreenToClient(handle.hwnd.get() as _, &mut point) == 0 } {
+        return None;
+    }
+    Some(winit::dpi::PhysicalPosition::new(f64::from(point.x), f64::from(point.y)))
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct OutputSettings {
     width: u32, height: u32, samples: u32,
+    device: cpu_render::Device,
+    cpu_threads: Option<usize>,
     denoise: Option<denoise::Backend>, viewport_denoise: Option<denoise::Backend>,
     viewport_denoise_interval: u32,
     intelligent_sampling: bool,
     viewport_noise: noise_sampling::Settings,
     render_noise: noise_sampling::Settings,
     time_limit: f32,
-    status: String, progress: f32,
+    #[serde(skip)]
+    status: String,
+    #[serde(skip)]
+    progress: f32,
 }
 impl Default for OutputSettings { fn default() -> Self { Self {
-    width: 1920, height: 1080, samples: 16, denoise: None, viewport_denoise: None,
+    width: 1920, height: 1080, samples: 16, device: cpu_render::Device::Auto, cpu_threads: None, denoise: None, viewport_denoise: None,
     viewport_denoise_interval: viewport_denoise::DEFAULT_INTERVAL, intelligent_sampling: false,
     viewport_noise: noise_sampling::Settings::new(0.1), render_noise: noise_sampling::Settings::new(0.01),
     time_limit: 0.0, status: String::new(), progress: 0.0,
 } } }
-struct RenderJob { receiver: std::sync::mpsc::Receiver<export::Update>, cancel: Arc<std::sync::atomic::AtomicBool> }
-
-#[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
-enum ControlsTab {
-    #[default]
-    Formula,
-    Surface,
-    Material,
-    Lighting,
-    Color,
-    Camera,
-    Presets,
+struct RenderJob {
+    receiver: std::sync::mpsc::Receiver<export::Update>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    compiling: bool,
 }
 
-impl ControlsTab {
-    const ALL: [Self; 7] = [Self::Formula, Self::Surface, Self::Material, Self::Lighting, Self::Camera, Self::Color, Self::Presets];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Formula => "Formula",
-            Self::Surface => "Surface",
-            Self::Material => "Material",
-            Self::Lighting => "Lighting",
-            Self::Color => "Color",
-            Self::Camera => "Camera",
-            Self::Presets => "Presets",
-        }
-    }
-
-    fn button(self, ui: &mut egui::Ui, selected: bool) -> egui::Response {
-        let response = ui.add_sized([27.0, 27.0], egui::Button::new("").selected(selected));
-        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, self.label()));
-        let painter = ui.painter();
-        let color = ui.style().interact_selectable(&response, selected).text_color();
-        let stroke = egui::Stroke::new(1.35_f32, color);
-        let center = response.rect.center();
-        let point = |x, y| center + egui::vec2(x, y);
-        let outline = |points: Vec<egui::Pos2>| painter.add(egui::Shape::closed_line(points, stroke));
-        match self {
-            Self::Formula => {
-                outline(vec![point(0.0, -7.0), point(7.0, 6.0), point(-7.0, 6.0)]);
-                outline(vec![point(-3.5, -0.5), point(3.5, -0.5), point(0.0, 6.0)]);
-            }
-            Self::Surface => {
-                for y in [-4.5, 0.0, 4.5] {
-                    painter.add(egui::Shape::line(vec![point(-7.0, y + 1.5), point(-2.0, y - 1.5), point(2.0, y + 1.5), point(7.0, y - 1.5)], stroke));
-                }
-            }
-            Self::Material => {
-                painter.circle_stroke(center, 6.5, stroke);
-                painter.circle_filled(point(-2.0, -2.0), 1.8, color);
-            }
-            Self::Lighting => {
-                painter.circle_stroke(center, 3.5, stroke);
-                for i in 0..8 {
-                    let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let ray = egui::vec2(angle.cos(), angle.sin());
-                    painter.line_segment([center + ray * 5.5, center + ray * 8.0], stroke);
-                }
-            }
-            Self::Color => {
-                for (y, handle) in [(-4.0, -2.5), (4.0, 2.5)] {
-                    painter.line_segment([point(-7.0, y), point(7.0, y)], stroke);
-                    painter.circle_filled(point(handle, y), 2.2, color);
-                }
-            }
-            Self::Camera => {
-                let body = egui::Rect::from_center_size(point(-2.5, 0.0), egui::vec2(10.0, 9.0));
-                painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
-                outline(vec![point(2.5, -2.5), point(7.0, -5.0), point(7.0, 5.0), point(2.5, 2.5)]);
-            }
-            Self::Presets => {
-                let rect = egui::Rect::from_center_size(center, egui::vec2(14.0, 12.0));
-                painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
-                painter.add(egui::Shape::line(vec![point(-5.0, 4.0), point(-1.0, 0.0), point(2.0, 3.0), point(5.0, 0.0)], stroke));
-            }
-        }
-        response.on_hover_text(self.label())
-    }
+struct App {
+    cpu_viewport: cpu_viewport::CpuViewport,
+    scene_frame: graph_workspace::scene::SceneFrame, displayed_title: String, graph_workspace: graph_workspace::GraphWorkspace, gpu_progress: gpu_render::progress::Progress, pixel_sampling: pixel_sampling::PixelSampling, adaptive_viewport: adaptive_viewport::AdaptiveViewport, hdri: Option<hdri::Panorama>, hdri_input: String, hdri_status: String, about: about::About, startup: startup::Startup, event_proxy: Option<winit::event_loop::EventLoopProxy<startup::Event>>, window: Option<Arc<Window>>, renderer: Option<Renderer>, camera: Camera, keys: HashSet<KeyCode>, looking: bool, last_frame: Instant, slice: Option<f32>, power: f32, fractal: Fractal, mutation: MutationStage, extra_mutations: Vec<MutationStage>, base_weight: f32, menger_parameters: MengerParameters, mandelbox_parameters: MandelboxParameters, mandelbulb_parameters: MandelbulbParameters, fold_parameters: FoldParameters, sierpinski: SierpinskiParameters, four_branch: FourBranchParameters, orbit_depths: OrbitDepths, diagnostic: bool, material: u32, material_settings: [f32; 5], material_finish: SurfaceFinish, custom_finish: SurfaceFinish, matcap: MatcapMaterial, ao: bool, ao_strength: f32, ao_radius: f32, exposure: f32, contrast: f32, normal_smoothing: f32, quality: f32, distant_filter: f32, lighting: Lighting, still_samples: u32, moving_samples: u32, moving_bounces: u32, ui_deadline: Option<Instant>, last_scene: Vec<f32>, egui_ctx: egui::Context, egui_state: Option<egui_winit::State>, preset_status: String, presets: preset_gallery::Gallery, capture_slot: Option<mengervibes::math_graph::Id>, output: OutputSettings, render_job: Option<RenderJob>, start_export: bool, effects: CameraEffects, background_color: [f32; 3], show_frame: bool, frame: Option<egui::Rect>, picking_white_balance: bool, white_balance_point: Option<[f32; 2]>, picking_focus: bool, focus_point: Option<[f32; 2]>, focus_status: String, history: history::History, history_actions: Vec<history::Action>, modifiers: winit::keyboard::ModifiersState }
+/// The preview of a preset: the part of a window capture inside `crop` (the render frame, in
+/// points), scaled to fit 200 x 140 without changing its shape. Without a crop the whole image.
+fn preset_thumbnail(image: &image::RgbaImage, crop: Option<egui::Rect>, pixels_per_point: f32) -> image::RgbaImage {
+    let (width, height) = image.dimensions();
+    let (x, y, w, h) = crop
+        .map(|rect| {
+            let edge = |value: f32, limit: u32, low: u32| ((value * pixels_per_point).round().max(low as f32) as u32).min(limit);
+            let (x0, y0) = (edge(rect.min.x, width, 0), edge(rect.min.y, height, 0));
+            let (x1, y1) = (edge(rect.max.x, width, x0), edge(rect.max.y, height, y0));
+            (x0, y0, x1 - x0, y1 - y0)
+        })
+        .filter(|(_, _, w, h)| *w > 0 && *h > 0)
+        .unwrap_or((0, 0, width, height));
+    let cropped = image::imageops::crop_imm(image, x, y, w, h).to_image();
+    let scale = (200.0 / w as f32).min(140.0 / h as f32);
+    let size = |length: u32| ((length as f32 * scale).round() as u32).max(1);
+    image::imageops::resize(&cropped, size(w), size(h), image::imageops::FilterType::Triangle)
 }
-struct App { still_timing: StillTiming, pixel_sampling: pixel_sampling::PixelSampling, navigation_sample: u32, viewport_was_interacting: bool, adaptive_viewport: adaptive_viewport::AdaptiveViewport, hdri: Option<hdri::Panorama>, hdri_input: String, hdri_status: String, about: about::About, startup: startup::Startup, event_proxy: Option<winit::event_loop::EventLoopProxy<startup::Event>>, window: Option<Arc<Window>>, renderer: Option<Renderer>, camera: Camera, keys: HashSet<KeyCode>, looking: bool, last_frame: Instant, slice: Option<f32>, power: f32, fractal: Fractal, mutation: MutationStage, extra_mutations: Vec<MutationStage>, base_weight: f32, menger_parameters: MengerParameters, mandelbox_parameters: MandelboxParameters, mandelbulb_parameters: MandelbulbParameters, fold_parameters: FoldParameters, sierpinski: SierpinskiParameters, four_branch: FourBranchParameters, orbit_depths: OrbitDepths, diagnostic: bool, material: u32, material_settings: [f32; 5], material_finish: SurfaceFinish, custom_finish: SurfaceFinish, matcap: MatcapMaterial, ao: bool, ao_strength: f32, ao_radius: f32, exposure: f32, contrast: f32, normal_smoothing: f32, quality: f32, distant_filter: f32, lighting: Lighting, still_samples: u32, moving_samples: u32, moving_bounces: u32, progress_samples: u32, progress_tile: u32, refine_tiles_per_frame: u32, idle_deadline: Option<Instant>, idle_ready: bool, last_scene: Vec<f32>, egui_ctx: egui::Context, egui_state: Option<egui_winit::State>, preset_status: String, presets: preset_gallery::Gallery, capture_slot: Option<u64>, output: OutputSettings, render_job: Option<RenderJob>, start_export: bool, left_open: bool, controls_tab: ControlsTab, right_open: bool, effects: CameraEffects, background_color: [f32; 3], show_frame: bool, frame: Option<egui::Rect>, picking_focus: bool, focus_point: Option<[f32; 2]>, focus_status: String, history: history::History, history_actions: Vec<history::Action>, modifiers: winit::keyboard::ModifiersState }
+
 impl Default for App {
     fn default() -> Self {
         let camera = Camera::starting_view();
         let effects = CameraEffects { focal: STARTING_FOCAL_MM, ..CameraEffects::default() };
-        Self { still_timing: StillTiming::default(), pixel_sampling: pixel_sampling::PixelSampling::default(), navigation_sample: 0, viewport_was_interacting: false, adaptive_viewport: adaptive_viewport::AdaptiveViewport::default(), hdri: None, hdri_input: String::new(), hdri_status: String::new(), about: about::About::default(), startup: startup::Startup::default(), event_proxy: None, window: None, renderer: None, camera, keys: HashSet::new(), looking: false, last_frame: Instant::now(), slice: None, power: 8.0, fractal: Fractal::default(), mutation: MutationStage::default(), extra_mutations: Vec::new(), base_weight: 1.0, menger_parameters: MengerParameters::default(), mandelbox_parameters: MandelboxParameters::default(), mandelbulb_parameters: MandelbulbParameters::default(), fold_parameters: FoldParameters::default(), sierpinski: SierpinskiParameters::default(), four_branch: FourBranchParameters::default(), orbit_depths: OrbitDepths::default(), diagnostic: false, material: MATCAP_MATERIAL, material_settings: DIFFUSE_DEFAULTS, material_finish: SurfaceFinish::default(), custom_finish: SurfaceFinish::default(), matcap: MatcapMaterial::default(), ao: false, ao_strength: 0.5, ao_radius: 0.048, exposure: 0.0, contrast: 1.0, normal_smoothing: 0.002, quality: 1.0, distant_filter: 2.0, lighting: Lighting::default(), still_samples: DEFAULT_VIEWPORT_SAMPLES, moving_samples: 1, moving_bounces: 1, progress_samples: 0, progress_tile: 0, refine_tiles_per_frame: 1, idle_deadline: None, idle_ready: false, last_scene: Vec::new(), egui_ctx: egui::Context::default(), egui_state: None, preset_status: String::new(), presets: preset_gallery::Gallery::default(), capture_slot: None, output: OutputSettings::default(), render_job: None, start_export: false, left_open: true, controls_tab: ControlsTab::default(), right_open: true, effects, background_color: DEFAULT_BACKGROUND, show_frame: true, frame: None, picking_focus: false, focus_point: None, focus_status: String::new(), history: history::History::default(), history_actions: Vec::new(), modifiers: winit::keyboard::ModifiersState::empty() }
+        Self { cpu_viewport: Default::default(), scene_frame: Default::default(), displayed_title: String::new(), graph_workspace: graph_workspace::GraphWorkspace::default(), gpu_progress: Default::default(), pixel_sampling: pixel_sampling::PixelSampling::default(), adaptive_viewport: adaptive_viewport::AdaptiveViewport::default(), hdri: None, hdri_input: String::new(), hdri_status: String::new(), about: about::About::default(), startup: startup::Startup::default(), event_proxy: None, window: None, renderer: None, camera, keys: HashSet::new(), looking: false, last_frame: Instant::now(), slice: None, power: 8.0, fractal: Fractal::default(), mutation: MutationStage::default(), extra_mutations: Vec::new(), base_weight: 1.0, menger_parameters: MengerParameters::default(), mandelbox_parameters: MandelboxParameters::default(), mandelbulb_parameters: MandelbulbParameters::default(), fold_parameters: FoldParameters::default(), sierpinski: SierpinskiParameters::default(), four_branch: FourBranchParameters::default(), orbit_depths: OrbitDepths::default(), diagnostic: false, material: MATCAP_MATERIAL, material_settings: DIFFUSE_DEFAULTS, material_finish: SurfaceFinish::default(), custom_finish: SurfaceFinish::default(), matcap: MatcapMaterial::default(), ao: false, ao_strength: 0.5, ao_radius: 0.048, exposure: 0.0, contrast: 1.0, normal_smoothing: 0.002, quality: 1.0, distant_filter: 2.0, lighting: Lighting::default(), still_samples: DEFAULT_VIEWPORT_SAMPLES, moving_samples: 1, moving_bounces: 1, ui_deadline: None, last_scene: Vec::new(), egui_ctx: egui::Context::default(), egui_state: None, preset_status: String::new(), presets: preset_gallery::Gallery::default(), capture_slot: None, output: OutputSettings::default(), render_job: None, start_export: false, effects, background_color: DEFAULT_BACKGROUND, show_frame: true, frame: None, picking_white_balance: false, white_balance_point: None, picking_focus: false, focus_point: None, focus_status: String::new(), history: history::History::default(), history_actions: Vec::new(), modifiers: winit::keyboard::ModifiersState::empty() }
     }
 }
 
-#[derive(Default)]
-struct StillTiming {
-    started: Option<Instant>,
-    pending: Option<std::sync::mpsc::Receiver<Instant>>,
-    completed: Option<Duration>,
-}
-
-impl StillTiming {
-    fn finish(&mut self, queue: &wgpu::Queue) {
-        if self.started.is_none() || self.pending.is_some() || self.completed.is_some() { return; }
-        let (send, pending) = std::sync::mpsc::channel();
-        queue.on_submitted_work_done(move || { let _ = send.send(Instant::now()); });
-        self.pending = Some(pending);
-    }
-}
 impl App {
     fn section_active(&self) -> bool { self.fractal == Fractal::Mandelbulb && self.slice.is_some() }
+
+    fn camera_locked_to_view(&self) -> bool {
+        self.scene_frame.view_camera
+            && self.scene_frame.camera.as_ref().is_some_and(|camera| camera.lock_camera_to_view)
+    }
+
+    fn toggle_camera_view(&mut self) {
+        self.scene_frame.view_camera = !self.scene_frame.view_camera;
+        self.camera.velocity = [0.0; 3];
+    }
+
+    fn edit_navigation<T>(&mut self, edit: impl FnOnce(&mut Camera) -> T) -> (T, Option<Camera>) {
+        let shot_view = self.camera_locked_to_view();
+        let mut view = self.camera.clone();
+        if shot_view && let Some(shot) = &self.scene_frame.camera {
+            view.copy_pose_from(&shot.camera);
+        }
+        let mut previous = view.clone();
+        let result = edit(&mut view);
+        previous.speed = view.speed;
+        previous.velocity = view.velocity;
+
+        if shot_view {
+            self.camera.speed = view.speed;
+            self.camera.velocity = view.velocity;
+        } else {
+            self.camera = view.clone();
+        }
+        if shot_view && view != previous && let Some(shot) = &mut self.scene_frame.camera {
+            shot.camera.copy_pose_from(&view);
+            return (result, Some(view));
+        }
+        (result, None)
+    }
+
+    fn navigate_view<T>(&mut self, edit: impl FnOnce(&mut Camera) -> T) -> T {
+        let (result, pose) = self.edit_navigation(edit);
+        if let Some(view) = pose {
+            self.graph_workspace.update_locked_camera_pose(&view);
+        }
+        result
+    }
 
     fn ray_traced_ao_preview(&self) -> bool {
         !self.lighting.path_traced && self.ao && self.ao_strength > 0.0 && !self.diagnostic && !self.section_active()
@@ -1573,8 +941,14 @@ impl App {
         self.lighting.enabled && self.lighting.shadows && self.lighting.intensity > 0.0
     }
 
-    fn fractal_title(&self) -> String {
-        format!("{APP_NAME} - {}", self.fractal.name())
+    fn project_title(&self) -> String {
+        let marker = if self.graph_workspace.is_dirty(self) { " *" } else { "" };
+        if let Some(path) = self.graph_workspace.project_path() {
+            let name = path.file_stem().unwrap_or(path.as_os_str());
+            format!("{} - {APP_NAME} - {}{marker}", path.display(), name.to_string_lossy())
+        } else {
+            format!("{APP_NAME} - Untitled{marker}")
+        }
     }
 
     fn viewport_scene(&self, size: winit::dpi::PhysicalSize<u32>, projection: [f32; 4]) -> Vec<f32> {
@@ -1582,6 +956,20 @@ impl App {
         scene.extend(self.lighting.environment_color);
         scene.extend([self.lighting.environment_strength, self.lighting.angular_radius]);
         scene.extend(self.lighting.path_preset());
+        scene.extend([
+            flag(self.scene_frame.view_camera), self.scene_frame.grade.code(),
+            self.scene_frame.background_studio as f32, self.scene_frame.background_rotation,
+            self.scene_frame.background_gain,
+            flag(self.scene_frame.background_display_color),
+        ]);
+        scene.extend(self.scene_frame.grade.uniforms());
+        if let Some(film) = &self.scene_frame.film {
+            scene.extend(film.crop);
+        }
+        if self.scene_frame.view_camera && let Some(shot) = &self.scene_frame.camera {
+            scene.extend(shot.camera.position);
+            scene.extend([shot.camera.yaw, shot.camera.pitch, shot.camera.view_roll(), shot.ortho_scale.unwrap_or(0.0)]);
+        }
         scene.extend([flag(self.lighting.enabled), flag(self.lighting.shadows)]);
         scene.extend(self.effects.preset());
         scene.extend(self.effects.bokeh());
@@ -1622,118 +1010,126 @@ impl App {
         else { self.still_samples }
     }
 
-    fn ui(&mut self, ctx: &egui::Context) {
-        if self.right_open {
-            egui::SidePanel::right("render_output").default_width(255.0).min_width(255.0).resizable(true).show(ctx, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.heading("Render");
-                    if ui.small_button("▶").on_hover_text("Hide render panel").clicked() { self.right_open = false; }
-                    self.about_button(ui);
-                });
-                ui.separator();
-                ui.add_enabled_ui(self.render_job.is_none(), |ui| {
-                    if ui.button("Render PNG").clicked() { self.start_export = true; }
-                });
-                if let Some(job) = &self.render_job {
-                    ui.add(egui::ProgressBar::new(self.output.progress).show_percentage());
-                    if ui.button("Cancel render").clicked() { job.cancel.store(true, std::sync::atomic::Ordering::Relaxed); }
-                }
-                if !self.output.status.is_empty() { ui.label(&self.output.status); }
-                ui.separator();
-                let body = ui.available_rect_before_wrap();
-                let settings_rect = body.shrink2(egui::vec2(4.0, 0.0));
-                let mut settings_ui = ui.new_child(egui::UiBuilder::new().id_salt("render_body").max_rect(settings_rect));
-                // Hovered widgets can paint outside their layout rectangle, inside the panel gutter.
-                settings_ui.set_clip_rect(ui.clip_rect().intersect(body));
-                ui.allocate_space(body.size());
-                egui::ScrollArea::vertical().id_salt("render_settings").auto_shrink([false, false]).show(&mut settings_ui, |ui| {
-                    ui.spacing_mut().slider_width = 64.0;
-                    self.render_settings_ui(ui);
-                });
-            });
-        } else {
-            egui::Area::new("open_render".into()).anchor(egui::Align2::RIGHT_TOP, [-5.0, 5.0]).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    self.about_button(ui);
-                    if ui.small_button("◀").on_hover_text("Show render panel").clicked() { self.right_open = true; }
-                });
-            });
-        }
-        if self.left_open {
-            egui::SidePanel::left("controls")
-                .default_width(320.0)
-                .min_width(CONTROLS_MIN_WIDTH)
-                .resizable(true)
-                .show(ctx, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        if ui.small_button("◀").on_hover_text("Hide controls").clicked() {
-                            self.left_open = false;
-                        }
-                        ui.heading("Controls");
-                        if ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo").small())
-                            .on_hover_text("Undo (Ctrl+Z)").clicked()
-                        {
-                            self.history_actions.push(history::Action::Undo);
-                        }
-                        if ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo").small())
-                            .on_hover_text("Redo (Ctrl+Shift+Z or Ctrl+Y)").clicked()
-                        {
-                            self.history_actions.push(history::Action::Redo);
-                        }
-                    });
-                    ui.separator();
-                    // A tab's contents must not resize the panel and change the camera projection.
-                    let body = ui.available_rect_before_wrap();
-                    let mut tab_ui = ui.new_child(egui::UiBuilder::new().id_salt("tab_body").max_rect(body));
-                    tab_ui.set_clip_rect(ui.clip_rect().intersect(body));
-                    ui.allocate_space(body.size());
-                    tab_ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(egui::vec2(27.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            for tab in ControlsTab::ALL {
-                                if tab.button(ui, self.controls_tab == tab).clicked() {
-                                    self.controls_tab = tab;
-                                }
-                            }
-                        });
-                        ui.separator();
-                        let tab = self.controls_tab;
-                        ui.allocate_ui_with_layout(ui.available_size_before_wrap(), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            if tab == ControlsTab::Presets {
-                                ui.heading(tab.label());
-                                if let Some(action) = self.presets.ui(ui, &self.preset_status) {
-                                    self.preset_action(action);
-                                }
-                                return;
-                            }
-                            egui::ScrollArea::vertical().id_salt(tab).auto_shrink([false, false]).show(ui, |ui| {
-                                ui.spacing_mut().slider_width = 88.0;
-                                ui.heading(tab.label());
-                                match tab {
-                                    ControlsTab::Formula => self.formula_ui(ui),
-                                    ControlsTab::Surface => self.surface_ui(ui),
-                                    ControlsTab::Material => self.material_ui(ui),
-                                    ControlsTab::Lighting => self.lighting_ui(ui),
-                                    ControlsTab::Color => self.color_ui(ui),
-                                    ControlsTab::Camera => self.camera_ui(ui),
-                                    ControlsTab::Presets => unreachable!(),
-                                }
-                            });
-                        });
-                    });
-                });
-        } else {
-            egui::Area::new("open_controls".into()).anchor(egui::Align2::LEFT_TOP, [5.0, 5.0]).show(ctx, |ui| {
-                if ui.small_button("▶").on_hover_text("Show controls").clicked() { self.left_open = true; }
-            });
-        }
-        if !self.left_open || self.controls_tab != ControlsTab::Presets {
-            self.presets.hide();
-        }
-        self.about.show(ctx, self.event_proxy.as_ref());
+    fn uses_cpu_viewport(&self) -> bool {
+        self.output.device == cpu_render::Device::Cpu
+            || (self.output.device == cpu_render::Device::Auto
+                && self.scene_frame.precision == graph_workspace::scene::Precision::Fp64)
     }
 
+    fn cpu_viewport_rect(&self, viewport: egui::Rect, frame: egui::Rect) -> egui::Rect {
+        if self.scene_frame.camera.as_ref().is_some_and(|camera| camera.render_region) {
+            frame
+        } else {
+            viewport
+        }
+    }
+
+    fn update_cpu_viewport(&mut self, window: Arc<Window>, moving: bool, coasting: bool, pixels_per_point: f32) {
+        let Some((viewport, frame)) = self.graph_workspace.viewport.zip(self.frame) else {
+            self.cpu_viewport.clear();
+            return;
+        };
+        let Some(project) = self.graph_workspace.snapshot().filter(|project| project.render_tree().is_some()) else {
+            self.cpu_viewport.clear();
+            return;
+        };
+        let rect = self.cpu_viewport_rect(viewport, frame);
+        let size = [rect.width(), rect.height()].map(|side| (side * pixels_per_point).round().max(1.0));
+        let mut uniforms = self.camera_uniforms(size, (!moving).then_some(0), [0.0; 4], false);
+        uniforms[9] = graph_render::GRAPH_ID;
+        uniforms[10] = (frame.height() * pixels_per_point).max(1.0);
+        uniforms[GRAPH_PARAMETER_OFFSET..].fill(0.0);
+        use mengervibes::render_engine::{ViewportMode, ViewportRequest};
+        self.cpu_viewport.update(ViewportRequest {
+            project,
+            image: mengervibes::render_engine::Request {
+                width: size[0] as u32,
+                height: size[1] as u32,
+                samples: if moving { 1 } else { self.still_sample_target() },
+                time_limit: Duration::ZERO,
+                uniforms,
+                environment: self.environment_texture().as_ref().map(hdri::Environment::cpu),
+            },
+            projection: camera_effects::viewport_projection(rect, frame),
+            mode: if moving { ViewportMode::Navigation } else { ViewportMode::Refine },
+        }, self.output.cpu_threads, coasting, move || window.request_redraw());
+    }
+
+    fn viewport_focus(&self, uniforms: [f32; CAMERA_UNIFORM_FLOATS], uv: [f32; 2]) -> Option<f32> {
+        if self.uses_cpu_viewport() {
+            let project = self.graph_workspace.snapshot()?;
+            return cpu_render::focus(&project, &uniforms, uv);
+        }
+        self.renderer.as_ref()?.viewport.pick_active_field(uniforms, uv)
+    }
+
+    fn still_request(&self, [width, height]: [u32; 2], samples: u32) -> gpu_render::still::Request {
+        let transparent = self.scene_frame.film.as_ref().is_some_and(|film| film.transparent);
+        gpu_render::still::Request {
+            width, height, samples, noise: self.output.render_noise,
+            time_limit: Duration::from_secs_f32(self.output.time_limit.max(0.0).min(86400.0)),
+            denoise: if transparent { None } else { self.output.denoise },
+            uniforms: self.camera_uniforms([width as f32, height as f32], None, [0.0; 4], true),
+            environment: self.environment_texture(),
+        }
+    }
+
+    fn begin_export(&mut self, window: Arc<Window>) {
+        let precision64 = self.scene_frame.precision == graph_workspace::scene::Precision::Fp64;
+        if precision64 && self.output.device == cpu_render::Device::Gpu {
+            self.output.status = "FP64 export requires CPU. Choose Auto or CPU in Render Settings.".into();
+            return;
+        }
+        let export_cpu = self.uses_cpu_viewport();
+        let Some(project) = self.graph_workspace.snapshot().filter(|project| project.render_tree().is_some()) else {
+            self.output.status = "Choose a render tree.".into();
+            return;
+        };
+        if !export_cpu
+            && self.renderer.as_ref().and_then(|renderer| renderer.viewport.graph.as_ref()).map(|graph| graph.recipe.tree) != project.render_tree()
+        {
+            self.output.status = "The render tree is still preparing.".into();
+            return;
+        }
+        let size = [self.output.width, self.output.height].map(|side| side.clamp(64, 8192));
+        let request = self.still_request(size, self.output.samples);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut compiling = false;
+        if export_cpu {
+            export::spawn_cpu(project, request.shared(), self.output.cpu_threads, cancel.clone(), sender, window.clone());
+        } else {
+            let Some(renderer) = &self.renderer else { return; };
+            let Some(graph) = &renderer.viewport.graph else { return; };
+            compiling = graph.export.get().is_none();
+            export::spawn_gpu(project, graph.recipe.tree, renderer.viewport.device.clone(), renderer.viewport.queue.clone(), graph.export.clone(), graph.recipe.source.clone(), request, cancel.clone(), sender, window.clone());
+        }
+        self.render_job = Some(RenderJob { receiver, cancel, compiling });
+        self.output.progress = 0.0;
+        self.output.status = if compiling { "Compiling PNG shaders" } else { "Rendering PNG" }.into();
+        window.request_redraw();
+    }
+
+    fn ui(&mut self, ctx: &egui::Context) {
+        let mut workspace = std::mem::take(&mut self.graph_workspace);
+        workspace.show(ctx, self);
+        self.graph_workspace = workspace;
+        if std::mem::take(&mut self.graph_workspace.new_project_requested) {
+            self.new_project();
+        }
+        match self.graph_workspace.preset_action.take() {
+            Some(preset_gallery::Action::Load(id)) => {
+                self.graph_workspace.loading_preset = Some(id);
+                ctx.request_repaint();
+            }
+            Some(action) => self.preset_action(action),
+            None => {}
+        }
+        let mut workspace = std::mem::take(&mut self.graph_workspace);
+        workspace.apply_scene_graph(self);
+        self.graph_workspace = workspace;
+        self.about.show(ctx, self.event_proxy.as_ref());
+    }
     fn about_button(&mut self, ui: &mut egui::Ui) {
         if ui.small_button("About").clicked() {
             self.keys.clear();
@@ -1742,44 +1138,7 @@ impl App {
             self.about.open = true;
         }
     }
-    fn formula_ui(&mut self, ui: &mut egui::Ui) {
-        let mut selected = self.fractal;
-        egui::ComboBox::from_label("Fractal")
-            .selected_text(self.fractal.name())
-            .show_ui(ui, |ui| {
-                for fractal in Fractal::ALL {
-                    ui.selectable_value(&mut selected, fractal, fractal.name());
-                }
-            });
-        if selected != self.fractal {
-            self.select_fractal(selected);
-        }
-        self.orbit_depths.ui(ui, self.fractal);
-        let reset = match self.fractal {
-            Fractal::Mandelbulb => {
-                precision_slider(ui, &mut self.power, 2.0..=23.0, "Power", false, false);
-                self.mandelbulb_parameters.ui(ui);
-                let reset = ui.button("Reset Mandelbulb parameters").clicked();
-                if reset {
-                    self.power = 8.0;
-                    self.mandelbulb_parameters = MandelbulbParameters::default();
-                }
-                let mut enabled = self.slice.is_some();
-                if ui.checkbox(&mut enabled, "Section").changed() { self.slice = enabled.then_some(0.0); }
-                if let Some(z) = &mut self.slice { precision_slider(ui, z, -2.0..=2.0, "Section Z", false, false); }
-                reset
-            }
-            Fractal::Mandelbox => self.mandelbox_parameters.ui(ui),
-            Fractal::Menger => { self.menger_parameters.ui(ui); false }
-            Fractal::Sierpinski => { self.sierpinski.ui(ui); false }
-            Fractal::FourBranch => { self.four_branch.ui(ui); false }
-            Fractal::Kifs | Fractal::AmazingSurface | Fractal::PseudoKleinian => self.fold_parameters.ui(ui, self.fractal),
-        };
-        if reset { self.orbit_depths.reset(self.fractal); }
-        ui.separator();
-        self.mutations_ui(ui);
-    }
-
+    #[cfg(test)]
     fn select_fractal(&mut self, fractal: Fractal) {
         let starting = Camera::framed_view(self.fractal);
         let at_starting_view = self.camera.position == starting.position
@@ -1792,58 +1151,12 @@ impl App {
     }
 
     fn reset_framing(&mut self) {
-        self.camera = Camera { speed: self.camera.speed, ..Camera::framed_view(self.fractal) };
+        let framed = Camera::framed_view(self.fractal);
+        self.navigate_view(|view| {
+            view.copy_pose_from(&framed);
+            view.velocity = [0.0; 3];
+        });
         self.effects.set_focal(STARTING_FOCAL_MM);
-    }
-
-    fn mutations_ui(&mut self, ui: &mut egui::Ui) {
-        precision_slider(ui, &mut self.base_weight, 0.0..=1.0, "Base weight", false, false)
-            .on_hover_text("Weight of the base formula. If every weight is zero, the base formula is shown.");
-        let has_first = self.mutation.formula.is_some() || !self.extra_mutations.is_empty();
-        if has_first {
-            ui.horizontal(|ui| {
-                ui.strong("Mutation 1");
-                if ui.small_button("Remove").clicked() {
-                    self.mutation = if self.extra_mutations.is_empty() {
-                        MutationStage::default()
-                    } else {
-                        self.extra_mutations.remove(0)
-                    };
-                }
-            });
-            self.mutation.ui(ui, self.fractal);
-        }
-
-        let mut remove = None;
-        for (index, stage) in self.extra_mutations.iter_mut().enumerate() {
-            ui.separator();
-            ui.push_id(index, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(format!("Mutation {}", index + 2));
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(index);
-                    }
-                });
-                stage.ui(ui, self.fractal);
-            });
-        }
-        if let Some(index) = remove {
-            self.extra_mutations.remove(index);
-        }
-        if ui.add_enabled(
-            self.extra_mutations.len() < MAX_MUTATIONS - 1, egui::Button::new("+ Add mutation"),
-        ).on_disabled_hover_text("Up to 8 mutations").clicked() {
-            let last = self.extra_mutations.last().unwrap_or(&self.mutation).formula;
-            let formula = Fractal::ALL.into_iter().find(|&formula| {
-                formula != self.fractal && Some(formula) != last
-            });
-            let stage = MutationStage { formula, ..MutationStage::default() };
-            if has_first {
-                self.extra_mutations.push(stage);
-            } else {
-                self.mutation = stage;
-            }
-        }
     }
 
     fn surface_ui(&mut self, ui: &mut egui::Ui) {
@@ -1927,17 +1240,31 @@ impl App {
         ui.horizontal(|ui| { ui.label("Base color"); color_edit_button(ui, color); });
     }
 
-    fn color_ui(&mut self, ui: &mut egui::Ui) {
-        precision_slider(ui, &mut self.exposure, -5.0..=5.0, "Exposure", false, false);
-        precision_slider(ui, &mut self.contrast, CONTRAST_RANGE, "Contrast", false, false)
-            .on_hover_text("1.0 preserves the original contrast.");
-        if ui.button("Reset color adjustments").clicked() {
-            self.exposure = 0.0;
-            self.contrast = 1.0;
+    fn render_device_ui(&mut self, ui: &mut egui::Ui, has_field: bool) {
+        use cpu_render::Device;
+        egui::ComboBox::from_label("Render device").selected_text(self.output.device.label()).show_ui(ui, |ui| {
+            for device in [Device::Auto, Device::Gpu, Device::Cpu] {
+                ui.add_enabled_ui(device != Device::Cpu || has_field, |ui| ui.selectable_value(&mut self.output.device, device, device.label()));
+            }
+        });
+        let maximum = cpu_render::available_threads();
+        let mut automatic = self.output.cpu_threads.is_none();
+        ui.horizontal(|ui| {
+            ui.label("CPU Threads");
+            if ui.checkbox(&mut automatic, format!("Auto ({maximum})")).changed() {
+                self.output.cpu_threads = (!automatic).then_some(maximum);
+            }
+        });
+        if let Some(threads) = &mut self.output.cpu_threads {
+            *threads = (*threads).clamp(1, maximum);
+            numeric_wheel::slider(ui, threads, 1..=maximum, 1.0, |slider| slider.text("Threads"));
+        }
+        if self.uses_cpu_viewport() {
+            ui.small("The CPU viewport renders the same materials and sun as the GPU. While moving it uses a smaller image and skips cast shadows.");
         }
     }
 
-    fn render_settings_ui(&mut self, ui: &mut egui::Ui) {
+    fn render_settings_body(&mut self, ui: &mut egui::Ui) {
         egui::ComboBox::from_label("Engine")
             .selected_text(if self.lighting.path_traced { "Path Traced" } else { "Ambient + AO" })
             .show_ui(ui, |ui| {
@@ -1953,51 +1280,21 @@ impl App {
                     ui.selectable_value(&mut self.pixel_sampling, mode, mode.label());
                 }
             }).response.on_hover_text("Subpixel sampling for the viewport and PNG renders.");
-        ui.heading("Viewport");
-        ui.add_enabled_ui(!self.diagnostic && !self.section_active(), |ui| {
-            Self::noise_controls(ui, "viewport_noise", &mut self.output.viewport_noise, &mut self.still_samples);
-            ui.add_enabled(!self.output.viewport_noise.enabled, egui::Checkbox::new(
-                &mut self.output.intelligent_sampling, "Intelligent ray sampling",
-            )).on_hover_text("Redistributes rays during still refinement. Available when Noise Threshold is off.");
-        });
-        ui.add_enabled_ui(!self.diagnostic && !self.section_active(), |ui| {
-            denoise::selector(ui, "Denoise viewport", &mut self.output.viewport_denoise);
-            ui.add_enabled(self.output.viewport_denoise.is_some(),
-                egui::Slider::new(&mut self.output.viewport_denoise_interval, 1..=512)
-                    .text("Denoise Interval").suffix(" spp").step_by(1.0).drag_value_speed(1.0).smart_aim(false))
-                .on_hover_text("Filters the first sample, then at fixed multiples of this interval, and at the final sample.");
-        });
-        egui::CollapsingHeader::new("Navigation").default_open(true).show(ui, |ui| {
-            let adaptive = &mut self.adaptive_viewport;
-            let toggled = ui.checkbox(&mut adaptive.enabled, "Adaptive resolution").changed();
-            let budget_changed = ui.add_enabled(adaptive.enabled,
-                egui::Slider::new(&mut adaptive.budget_ms, 8..=66).text("Pass budget").suffix(" ms"))
-                .on_hover_text("Target time for a complete navigation preview. The visor starts at quarter resolution per axis.").changed();
-            if toggled || budget_changed { adaptive.restart(); }
-            ui.add_enabled_ui(!self.diagnostic, |ui| {
-                egui::ComboBox::from_label("Moving Samples").selected_text(self.moving_samples.to_string()).show_ui(ui, |ui| {
-                    for count in MOVING_SAMPLE_COUNTS {
-                        ui.selectable_value(&mut self.moving_samples, count, count.to_string());
-                    }
-                }).response.on_hover_text("Samples per frame while moving or looking around. Higher values can slow navigation.");
-            });
-            if self.lighting.path_traced {
-                ui.add_enabled_ui(self.path_traced_preview(), |ui| {
-                    ui.add(egui::Slider::new(&mut self.moving_bounces, 1..=8).text("Moving bounces"))
-                        .on_hover_text("Bounces while moving or looking around. Higher values can slow navigation.");
-                });
-            }
-        });
-        ui.separator();
         ui.heading("Render PNG");
         ui.add_enabled_ui(self.render_job.is_none(), |ui| {
-            Self::noise_controls(ui, "render_noise", &mut self.output.render_noise, &mut self.output.samples);
+            if self.output.device == cpu_render::Device::Cpu {
+                numeric_wheel::slider(ui, &mut self.output.samples, 1..=4096, 1.0, |slider| slider.logarithmic(true).text("Samples"));
+            } else {
+                Self::noise_controls(ui, "render_noise", &mut self.output.render_noise, &mut self.output.samples);
+            }
             ui.horizontal(|ui| {
                 ui.label("Time Limit");
-                ui.add(egui::DragValue::new(&mut self.output.time_limit).range(0.0..=86400.0).speed(0.1).suffix(" s"))
+                numeric_wheel::drag(ui, &mut self.output.time_limit, 0.0..=86400.0, 0.1, |field| field.speed(0.1).suffix(" s"))
                     .on_hover_text("Time budget for tracing. 0 is unlimited. Finishes at least one pass over every tile before denoising and saving.");
             });
-            denoise::selector(ui, "Denoise PNG", &mut self.output.denoise);
+            if !self.uses_cpu_viewport() {
+                denoise::selector(ui, "Denoise PNG", &mut self.output.denoise);
+            }
         });
         if !self.section_active() && self.effects.dof_enabled && self.effects.aperture > 0.0 && self.output.samples == 1 {
             ui.small("Use 4 or more PNG samples for smoother depth of field.");
@@ -2005,46 +1302,82 @@ impl App {
         if self.lighting.path_traced {
             ui.separator();
             ui.heading("Light Paths");
-            ui.add(egui::Slider::new(&mut self.lighting.bounces, 1..=8).text("Max bounces"))
+            numeric_wheel::slider(ui, &mut self.lighting.bounces, 1..=8, 1.0, |slider| slider.text("Max bounces"))
                 .on_hover_text("Bounces for the still viewport and PNG. 1 lights the visible surface. Higher values add indirect light.");
         }
         ui.separator();
-        ui.heading("Output");
-        ui.add_enabled_ui(self.render_job.is_none(), |ui| {
-            egui::Grid::new("output_dimensions").show(ui, |ui| {
-                for (label, dimension) in [("Width", &mut self.output.width), ("Height", &mut self.output.height)] {
-                    ui.label(label);
-                    ui.add(egui::DragValue::new(dimension).range(64..=8192).speed(4).suffix(" px"));
-                    ui.end_row();
-                }
+    }
+
+    fn viewport_settings_ui(&mut self, ui: &mut egui::Ui) -> Option<Camera> {
+        ui.heading("Viewport");
+        let cpu_viewport = self.uses_cpu_viewport();
+        if cpu_viewport {
+            ui.add_enabled_ui(!self.diagnostic, |ui| {
+                numeric_wheel::drag(ui, &mut self.still_samples, 1..=noise_sampling::MAX_SAMPLES, 1.0,
+                    |field| field.prefix("Samples "));
             });
-            if ui.button("Swap width and height").clicked() {
-                std::mem::swap(&mut self.output.width, &mut self.output.height);
+            ui.small("Noise Threshold, Intelligent ray sampling and Denoise viewport require GPU rendering.");
+        } else {
+            ui.add_enabled_ui(!self.diagnostic && !self.section_active(), |ui| {
+                Self::noise_controls(ui, "viewport_noise", &mut self.output.viewport_noise, &mut self.still_samples);
+                ui.add_enabled(!self.output.viewport_noise.enabled, egui::Checkbox::new(
+                    &mut self.output.intelligent_sampling, "Intelligent ray sampling",
+                )).on_hover_text("Redistributes rays during still refinement. Available when Noise Threshold is off.");
+                denoise::selector(ui, "Denoise viewport", &mut self.output.viewport_denoise);
+                ui.add_enabled_ui(self.output.viewport_denoise.is_some(), |ui| {
+                    numeric_wheel::slider(ui, &mut self.output.viewport_denoise_interval, 1..=512, 1.0,
+                        |slider| slider.text("Denoise Interval").suffix(" spp").step_by(1.0).drag_value_speed(1.0).smart_aim(false))
+                        .on_hover_text("Filters the first sample, then at fixed multiples of this interval, and at the final sample.");
+                });
+            });
+        }
+        egui::CollapsingHeader::new("Navigation").default_open(true).show(ui, |ui| {
+            if cpu_viewport {
+                ui.small("CPU navigation uses automatic resolution and one sample per frame.");
+                return;
+            }
+            let adaptive = &mut self.adaptive_viewport;
+            let toggled = ui.checkbox(&mut adaptive.enabled, "Adaptive resolution").changed();
+            let budget_changed = ui.add_enabled_ui(adaptive.enabled, |ui| {
+                numeric_wheel::slider(ui, &mut adaptive.budget_ms, 8..=66, 1.0,
+                    |slider| slider.text("Pass budget").suffix(" ms"))
+                    .on_hover_text("Target time for a complete navigation preview. The visor starts at quarter resolution per axis.").changed()
+            }).inner;
+            if toggled || budget_changed { adaptive.restart(); }
+            ui.add_enabled_ui(!self.diagnostic, |ui| {
+                numeric_wheel::choices(ui, "Moving Samples", &mut self.moving_samples, &MOVING_SAMPLE_COUNTS,
+                    |count| count.to_string())
+                    .on_hover_text("Samples per frame while moving or looking around. Higher values can slow navigation.");
+            });
+            if self.lighting.path_traced {
+                ui.add_enabled_ui(self.path_traced_preview(), |ui| {
+                    numeric_wheel::slider(ui, &mut self.moving_bounces, 1..=8, 1.0, |slider| slider.text("Moving bounces"))
+                        .on_hover_text("Bounces while moving or looking around. Higher values can slow navigation.");
+                });
             }
         });
-        ui.checkbox(&mut self.show_frame, "Show render frame");
-        ui.small("Images are saved in the renders folder.");
-
         ui.separator();
-        egui::CollapsingHeader::new("Viewport diagnostics").show(ui, |ui| {
-            self.viewport_diagnostics_ui(ui);
-        });
+        let pose = self.navigation_ui(ui);
+        self.viewport_diagnostics_ui(ui);
+        pose
     }
 
     fn noise_controls(ui: &mut egui::Ui, id: &'static str, settings: &mut noise_sampling::Settings, max_samples: &mut u32) {
         egui::Grid::new(id).show(ui, |ui| {
             ui.checkbox(&mut settings.enabled, "Noise Threshold")
                 .on_hover_text("Stop sampling pixels when their estimated noise falls below the threshold.");
-            ui.add_enabled(settings.enabled, egui::DragValue::new(&mut settings.threshold)
-                .range(0.0..=1.0).speed(0.001).fixed_decimals(4))
-                .on_hover_text("Lower values refine the image longer. 0 chooses a threshold based on Max Samples.");
+            ui.add_enabled_ui(settings.enabled, |ui| {
+                numeric_wheel::drag(ui, &mut settings.threshold, 0.0..=1.0, 0.001,
+                    |field| field.speed(0.001).fixed_decimals(4))
+                    .on_hover_text("Lower values refine the image longer. 0 chooses a threshold based on Max Samples.");
+            });
             ui.end_row();
             ui.label(if settings.enabled { "Max Samples" } else { "Samples" });
-            ui.add(egui::DragValue::new(max_samples).range(1..=noise_sampling::MAX_SAMPLES));
+            numeric_wheel::drag(ui, max_samples, 1..=noise_sampling::MAX_SAMPLES, 1.0, |field| field);
             ui.end_row();
             if settings.enabled {
                 ui.label("Min Samples");
-                ui.add(egui::DragValue::new(&mut settings.min_samples).range(0..=*max_samples))
+                numeric_wheel::drag(ui, &mut settings.min_samples, 0..=*max_samples, 1.0, |field| field)
                     .on_hover_text("Minimum samples before the convergence check. 0 chooses a value based on Noise Threshold.");
                 ui.end_row();
             }
@@ -2052,11 +1385,15 @@ impl App {
     }
 
     fn viewport_diagnostics_ui(&self, ui: &mut egui::Ui) {
+        if self.uses_cpu_viewport() {
+            ui.small(if self.lighting.path_traced { "CPU viewport · Diffuse path tracing" } else { "CPU viewport · Direct light and shadows" });
+            return;
+        }
         // Keep the scroll area stable when measurements appear or disappear.
         let row_height = ui.text_style_height(&egui::TextStyle::Small) + ui.spacing().item_spacing.y;
         ui.set_min_height(12.0 * row_height);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        let still_time = self.still_timing.completed.map_or_else(|| "—".to_string(), |elapsed| {
+        let still_time = self.gpu_progress.elapsed.map_or_else(|| "—".to_string(), |elapsed| {
             format!("{:.2} s", elapsed.as_secs_f64())
         });
         ui.small(format!("Still time: {still_time}"))
@@ -2081,21 +1418,21 @@ impl App {
             || self.output.viewport_denoise.is_some() || self.output.viewport_noise.enabled
         {
             let target = self.still_sample_target();
-            let samples = if self.idle_ready { self.progress_samples.min(target) } else { 0 };
+            let samples = if self.gpu_progress.ready { self.gpu_progress.samples.min(target) } else { 0 };
             ui.small(format!("Completed: {samples} / {target} passes"))
                 .on_hover_text("A pass can trace different numbers of rays per pixel with Noise Threshold or Intelligent ray sampling.");
         }
         if let Some(renderer) = &self.renderer {
-            if let Some(remaining) = renderer.noise_remaining {
+            if let Some(remaining) = renderer.viewport.noise_remaining {
                 if remaining == 0 { ui.small("Noise threshold reached"); }
-                else if let Some(tiles) = &renderer.noise_tiles {
+                else if let Some(tiles) = &renderer.viewport.noise_tiles {
                     ui.small(format!("{remaining} active pixels in {} tiles", tiles.len()));
                 }
             }
             if self.output.intelligent_sampling && self.still_sample_target() >= 3 {
-                if let Some(status) = renderer.intelligent_sampling.status(self.output.viewport_denoise.is_some()) { ui.small(status); }
+                if let Some(status) = renderer.viewport.intelligent_sampling.status(self.output.viewport_denoise.is_some()) { ui.small(status); }
             }
-            let denoiser = &renderer.viewport_denoise;
+            let denoiser = &renderer.viewport.viewport_denoise;
             if let Some((backend, samples)) = denoiser.active_snapshot() {
                 ui.small(format!("Denoising {samples} spp on {}", backend.label()));
             }
@@ -2110,7 +1447,7 @@ impl App {
         }
     }
 
-    fn lighting_ui(&mut self, ui: &mut egui::Ui) {
+    fn lighting_ui(&mut self, ui: &mut egui::Ui, path_traced: bool) {
         ui.heading("Directional light");
         ui.checkbox(&mut self.lighting.enabled, "Enabled");
         ui.add_enabled_ui(self.lighting.enabled, |ui| {
@@ -2125,81 +1462,26 @@ impl App {
                     *angle = degrees.to_radians();
                 }
             }
-            precision_slider(ui, &mut self.lighting.intensity, 0.0..=4.0, "Intensity", false, false);
+            precision_slider(ui, &mut self.lighting.intensity, 0.0..=10.0, "Intensity", false, false);
             ui.add_enabled_ui(self.lighting.shadows, |ui| {
                 precision_slider(ui, &mut self.lighting.angular_radius, LIGHT_ANGULAR_RADIUS, "Angular radius (°)", false, false)
                     .on_hover_text("0° gives hard shadows. Larger angles soften the shadows as samples accumulate.");
             });
         });
-        ui.separator(); ui.heading("Environment");
-        let previous_source = self.lighting.environment;
-        let mut source = if self.lighting.path_traced || previous_source == HDRI_ENVIRONMENT { previous_source } else { 0 };
-        let shown_source = source;
-        egui::ComboBox::from_label("Source")
-            .selected_text(ENVIRONMENT_NAMES[source])
-            .show_ui(ui, |ui| {
-                for (index, name) in ENVIRONMENT_NAMES.into_iter().enumerate() {
-                    if self.lighting.path_traced || index == 0 || index == HDRI_ENVIRONMENT {
-                        ui.selectable_value(&mut source, index, name);
-                    }
-                }
-            });
-        if source != shown_source {
-            self.lighting.environment = source;
-            self.lighting.environment_strength = self.lighting.environment_strength.min(self.lighting.environment_intensity_max());
+        ui.separator();
+        ui.heading("Ambient occlusion");
+        if path_traced {
+            ui.small("Choose Ambient + AO as the Engine in Render Settings.");
         }
-        if source != 0 {
-            precision_slider(ui, &mut self.lighting.environment_rotation, -180.0..=180.0, "Rotation (°)", false, false);
-        }
-        if source == HDRI_ENVIRONMENT {
-            ui.add(egui::TextEdit::singleline(&mut self.hdri_input).hint_text("Path to a .hdr panorama"));
-            ui.horizontal(|ui| {
-                #[cfg(windows)]
-                if ui.button("Browse…").clicked() {
-                    match hdri::choose_file(self.window.as_deref()) {
-                        Ok(Some(path)) => {
-                            self.hdri_input = path.to_string_lossy().into_owned();
-                            self.apply_hdri_path(&path);
-                        }
-                        Ok(None) => {}
-                        Err(error) => self.hdri_status = error,
-                    }
-                }
-                if ui.add_enabled(!self.hdri_input.trim().is_empty(), egui::Button::new("Load")).clicked() {
-                    let path = std::path::PathBuf::from(self.hdri_input.trim().trim_matches('"'));
-                    self.apply_hdri_path(&path);
-                }
-            });
-            if !self.hdri_status.is_empty() { ui.small(&self.hdri_status); }
-        }
-        ui.horizontal(|ui| {
-            ui.label(if self.lighting.environment == HDRI_ENVIRONMENT || (self.lighting.path_traced && self.lighting.environment != 0) { "Tint" } else { "Light color" });
-            color_edit_button(ui, &mut self.lighting.environment_color);
-        });
-        let intensity_max = self.lighting.environment_intensity_max();
-        precision_slider(ui, &mut self.lighting.environment_strength, 0.0..=intensity_max, "Intensity", false, false);
-        let environment_supported = self.lighting.path_traced || self.lighting.environment == HDRI_ENVIRONMENT;
-        if environment_supported {
-            ui.checkbox(&mut self.lighting.show_environment, "Show environment as background");
-        }
-        let environment_visible = (self.lighting.path_traced || self.environment_texture().is_some())
-            && self.lighting.show_environment && !self.section_active();
-        ui.add_enabled_ui(!environment_visible, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Background color");
-                color_edit_button(ui, &mut self.background_color);
-            });
-        }).response.on_disabled_hover_text("Turn off Show environment as background to use a solid color.");
-        if !self.lighting.path_traced {
-            ui.separator();
-            ui.heading("Ambient occlusion");
+        ui.add_enabled_ui(!path_traced, |ui| {
             ui.checkbox(&mut self.ao, "Ray-traced AO")
                 .on_hover_text("Applies to both the viewport and PNG renders.");
             ui.add_enabled_ui(self.ao, |ui| {
                 precision_slider(ui, &mut self.ao_strength, AO_STRENGTH_RANGE, "Strength", false, false);
-                precision_slider(ui, &mut self.ao_radius, 0.0001..=2.0, "Radius", true, false);
+                precision_slider(ui, &mut self.ao_radius, AO_RADIUS_RANGE, "Radius", true, false)
+                    .on_hover_text("Radius at 3.2 units from the camera. It scales with the distance to the surface, so zooming in shrinks it.");
             });
-        }
+        });
         ui.separator();
         ui.heading("Fog");
         precision_slider(ui, &mut self.effects.fog_density, 0.0..=20.0, "Density", false, false);
@@ -2212,15 +1494,37 @@ impl App {
     }
 
     fn load_hdri(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let renderer = self.renderer.as_ref().ok_or("The graphics device is still starting.")?;
-        let panorama = hdri::Panorama::load(&renderer.device, &renderer.queue, path)?;
+        let panorama = hdri::Panorama::load(path)?;
         self.set_hdri(Some(panorama));
         Ok(())
     }
 
-    fn apply_hdri_path(&mut self, path: &std::path::Path) {
-        if let Err(error) = self.load_hdri(path) {
-            self.hdri_status = format!("HDRI load failed: {error}");
+    fn apply_project_preset(
+        &mut self, project: &mengervibes::math_graph::Project, preset: &mengervibes::math_graph::ProjectPreset,
+    ) {
+        self.restore_scene(&preset.legacy_values);
+        self.preset_status = format!("Loaded {}", preset.name);
+        self.apply_project_environment(project, &preset.environment);
+    }
+
+    fn apply_project_environment(
+        &mut self, project: &mengervibes::math_graph::Project, environment: &mengervibes::math_graph::Environment,
+    ) {
+        use mengervibes::math_graph::Environment;
+        self.set_hdri(None);
+        match environment {
+            Environment::Uniform => {}
+            Environment::Missing { original } => self.hdri_status = format!("Project HDRI unavailable: {original}"),
+            Environment::Embedded { resource } => {
+                let result = (|| {
+                    let asset = project.resources().get(resource).ok_or("Project HDRI unavailable")?;
+                    hdri::Panorama::embedded(asset.bytes.clone())
+                })();
+                match result {
+                    Ok(panorama) => self.set_hdri(Some(panorama)),
+                    Err(error) => self.hdri_status = error,
+                }
+            }
         }
     }
 
@@ -2232,15 +1536,18 @@ impl App {
         self.hdri = panorama;
     }
 
-    fn environment_texture(&self) -> Option<&hdri::Environment> {
+    fn environment_texture(&self) -> Option<hdri::Environment> {
+        if self.scene_frame.camera.is_some() {
+            return hdri::Environment::for_scene(self.scene_frame.light_hdr.as_ref(), self.scene_frame.background_hdr.as_ref());
+        }
         if self.lighting.environment == HDRI_ENVIRONMENT {
-            self.hdri.as_ref().map(|asset| &asset.texture)
+            self.hdri.as_ref().map(|asset| asset.texture.clone())
         } else {
             None
         }
     }
 
-    fn camera_ui(&mut self, ui: &mut egui::Ui) {
+    fn lens_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Lens");
         let mut focal = self.effects.focal;
         precision_slider(ui, &mut focal, 8.0..=120.0, "Focal length (mm)", false, false);
@@ -2265,15 +1572,9 @@ impl App {
                     self.effects.set_f_stop(f_stop);
                 }
                 precision_slider(ui, &mut self.effects.focus, 0.0001..=30.0, "Focus distance", true, false);
-                let blades = self.effects.aperture_blades;
-                egui::ComboBox::from_label("Aperture blades")
-                    .selected_text(if blades == 0 { "Circular".into() } else { blades.to_string() })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.effects.aperture_blades, 0, "Circular");
-                        for blades in 3..=16 {
-                            ui.selectable_value(&mut self.effects.aperture_blades, blades, blades.to_string());
-                        }
-                    });
+                const BLADE_COUNTS: [u32; 15] = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+                numeric_wheel::choices(ui, "Aperture blades", &mut self.effects.aperture_blades,
+                    &BLADE_COUNTS, |blades| if blades == 0 { "Circular".into() } else { blades.to_string() });
                 if self.effects.aperture_blades >= 3 {
                     precision_slider(ui, &mut self.effects.aperture_rotation, -180.0..=180.0, "Aperture rotation", false, true);
                 }
@@ -2284,50 +1585,94 @@ impl App {
                 else if !self.focus_status.is_empty() { ui.small(&self.focus_status); }
             });
         });
+    }
+
+    fn navigation_ui(&mut self, ui: &mut egui::Ui) -> Option<Camera> {
         ui.separator(); ui.heading("Navigation");
-        let mut roll_degrees = self.camera.roll.to_degrees();
-        precision_slider(ui, &mut roll_degrees, -180.0..=180.0, "Camera roll", false, true);
-        if roll_degrees != self.camera.roll.to_degrees() { self.camera.set_roll(roll_degrees.to_radians()); }
-        if ui.button("Reset rotation").clicked() { self.camera.yaw = 0.0; self.camera.pitch = 0.0; self.camera.set_roll(0.0); }
-        precision_slider(ui, &mut self.camera.speed, 0.001..=100.0, "Speed", true, false);
-        if ui.button("Reset framing").on_hover_text("Frame the selected fractal from its starting camera position.").clicked() {
-            self.reset_framing();
+        let fractal = self.fractal;
+        let (reset_framing, pose) = self.edit_navigation(|view| {
+            let mut roll_degrees = view.roll.to_degrees();
+            precision_slider(ui, &mut roll_degrees, -180.0..=180.0, "Camera roll", false, true);
+            if roll_degrees != view.roll.to_degrees() { view.set_roll(roll_degrees.to_radians()); }
+            if ui.button("Reset rotation").clicked() {
+                view.yaw = 0.0;
+                view.pitch = 0.0;
+                view.set_roll(0.0);
+            }
+            precision_slider(ui, &mut view.speed, 0.001..=100.0, "Speed", true, false);
+            let reset = ui.button("Reset framing")
+                .on_hover_text("Frame the selected fractal from its starting camera position.").clicked();
+            if reset { *view = Camera { speed: view.speed, ..Camera::framed_view(fractal) }; }
+            reset
+        });
+        if reset_framing {
+            self.effects.set_focal(STARTING_FOCAL_MM);
         }
         ui.small("WASD: move · E / Q: up / down\nRight mouse: look · Wheel: speed");
+        pose
     }
 
     fn preset_action(&mut self, action: preset_gallery::Action) {
         use preset_gallery::Action;
+        let mut workspace = std::mem::take(&mut self.graph_workspace);
         match action {
-            Action::ResetDefaults => self.reset_to_defaults(),
-            Action::Add => {
-                match self.presets.add(&self.preset_text()) {
-                    Ok(id) => {
-                        self.capture_slot = Some(id);
-                        self.preset_status = "Preset added. Capturing preview…".into();
-                    }
-                    Err(error) => self.preset_status = format!("Add failed: {error}"),
-                }
-            }
-            Action::Load(id) => self.load_preset(&self.presets.file(id, "txt")),
-            Action::Update(id) => {
-                if self.save_preset(&self.presets.file(id, "txt")) {
+            Action::Add => match workspace.add_preset(self) {
+                Ok(id) => {
                     self.capture_slot = Some(id);
+                    self.presets.show_last();
+                    self.preset_status = "Preset added. Capturing preview…".into();
+                }
+                Err(error) => self.preset_status = format!("Add failed: {error}"),
+            },
+            Action::Load(id) => {
+                if !workspace.load_preset(self, id) {
+                    self.preset_status = "Could not apply the preset".into();
                 }
             }
+            Action::Update(id) => match workspace.update_preset(self, id) {
+                Ok(()) => {
+                    self.capture_slot = Some(id);
+                    self.preset_status = "Preset updated".into();
+                }
+                Err(error) => self.preset_status = format!("Update failed: {error}"),
+            },
             Action::Remove(id) => {
-                self.preset_status = match self.presets.remove(id) {
-                    Ok(()) => "Preset removed".into(),
-                    Err(error) => format!("Remove failed: {error}"),
-                };
+                self.preset_status = if workspace.remove_preset(id) { "Preset removed" } else { "Remove failed" }.into();
             }
             Action::Rename(id, name) => {
-                self.preset_status = match self.presets.rename(id, name) {
-                    Ok(()) => "Preset renamed".into(),
-                    Err(error) => format!("Rename failed: {error}"),
-                };
+                self.preset_status = if workspace.rename_preset(id, name.trim().to_owned()) {
+                    "Preset renamed"
+                } else {
+                    "Rename failed"
+                }
+                .into();
+            }
+            Action::Export(id) => {
+                self.preset_status = workspace.export_preset_dialog(self, id);
             }
         }
+        self.graph_workspace = workspace;
+    }
+
+    /// Loads an old whole-project `.mvpreset` the way the benchmarks need it: values, output
+    /// settings, trees and HDRI.
+    #[cfg(test)]
+    fn load_benchmark_preset(&mut self, path: &str) {
+        let mut workspace = std::mem::take(&mut self.graph_workspace);
+        let preset = mengervibes::math_graph::Project::open(path).unwrap();
+        assert!(workspace.apply_scene_preset(self, &preset));
+        self.preset_status = "Preset loaded".into();
+        self.graph_workspace = workspace;
+    }
+
+    fn new_project(&mut self) {
+        self.graph_workspace.discard_project();
+        self.reset_to_defaults();
+        // A new project starts with its own undo history.
+        self.history = Default::default();
+        self.history_actions.clear();
+        self.observe_history(false);
+        self.preset_status = "New project.".into();
     }
 
     fn reset_to_defaults(&mut self) {
@@ -2340,6 +1685,7 @@ impl App {
 
         // Preserve the live app, saved presets, and Undo while restoring the working scene.
         *self = Self {
+            graph_workspace: std::mem::take(&mut self.graph_workspace),
             about: std::mem::take(&mut self.about),
             startup: std::mem::take(&mut self.startup),
             event_proxy: self.event_proxy.take(),
@@ -2348,8 +1694,7 @@ impl App {
             egui_ctx: self.egui_ctx.clone(),
             egui_state: self.egui_state.take(),
             presets: std::mem::take(&mut self.presets),
-            controls_tab: ControlsTab::Presets,
-            preset_status: "Defaults restored.".into(),
+            preset_status: String::new(),
             render_job: self.render_job.take(),
             history: std::mem::take(&mut self.history),
             modifiers: self.modifiers,
@@ -2357,18 +1702,26 @@ impl App {
         };
         self.observe_history(false);
         if let Some(window) = &self.window {
-            window.set_title(&self.fractal_title());
             window.request_redraw();
         }
     }
 
     fn update_render_frame(&mut self, ctx: &egui::Context) {
-        let available = ctx.available_rect();
+        let Some(available) = self.graph_workspace.viewport else {
+            self.frame = None;
+            return;
+        };
         let aspect = self.output.width as f32 / self.output.height as f32;
         let frame = camera_effects::render_frame(available, aspect);
         self.frame = Some(frame);
         let painter = ctx.layer_painter(egui::LayerId::background());
-        if self.show_frame || self.picking_focus {
+        let matte_visible = self.scene_frame.camera.as_ref().and_then(|camera| camera.passepartout)
+            .unwrap_or(self.show_frame);
+        let render_region = self.scene_frame.camera.as_ref().is_some_and(|camera| camera.render_region);
+        if self.uses_cpu_viewport() {
+            self.cpu_viewport.paint(&painter, self.cpu_viewport_rect(available, frame));
+        }
+        if matte_visible || render_region || self.picking_focus {
             let shade = egui::Color32::from_black_alpha(160);
             for (min, max) in [
                 (available.min, egui::pos2(available.max.x, frame.min.y)),
@@ -2377,13 +1730,28 @@ impl App {
                 (egui::pos2(frame.max.x, frame.min.y), egui::pos2(available.max.x, frame.max.y)),
             ] {
                 let matte = egui::Rect::from_min_max(min, max);
-                if matte.is_positive() { painter.rect_filled(matte, 0.0, shade); }
+                if !render_region && matte.is_positive() { painter.rect_filled(matte, 0.0, shade); }
             }
-            painter.with_clip_rect(available.shrink2(egui::vec2(2.0, 0.0)))
+            painter.with_clip_rect(available)
                 .rect_stroke(frame, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(180)), egui::StrokeKind::Inside);
         }
         if self.section_active() { self.picking_focus = false; }
-        if self.picking_focus && !ctx.is_pointer_over_area() {
+        if !self.section_active() {
+            self.graph_workspace.capture_point(ctx, frame);
+        }
+        if self.picking_white_balance {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.picking_white_balance = false;
+            } else if let Some(point) = ctx.input(|input| input.pointer.interact_pos()).filter(|point| frame.contains(*point)) {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                if ctx.input(|input| input.pointer.primary_clicked()) && self.pointer_in_graph_viewport() {
+                    let screen = ctx.screen_rect();
+                    self.white_balance_point = Some([(point.x - screen.left()) / screen.width(), (point.y - screen.top()) / screen.height()]);
+                    self.picking_white_balance = false;
+                }
+            }
+        }
+        if self.picking_focus && (!ctx.is_pointer_over_area() || self.pointer_in_graph_viewport()) {
             if let Some(point) = ctx.input(|input| input.pointer.interact_pos()).filter(|p| frame.contains(*p)) {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 if ctx.input(|input| input.pointer.primary_clicked()) {
@@ -2397,8 +1765,15 @@ impl App {
         }
     }
 
+    fn pointer_in_graph_viewport(&self) -> bool {
+        self.graph_workspace.viewport.is_some_and(|rect| {
+            self.egui_ctx.input(|state| state.pointer.hover_pos()).is_some_and(|p| rect.contains(p))
+        }) && !self.egui_ctx.is_using_pointer()
+    }
+
     fn camera_uniforms(&self, size: [f32; 2], progress: Option<u32>, frame: [f32; 4], export: bool) -> [f32; CAMERA_UNIFORM_FLOATS] {
-        let c = &self.camera;
+        let shot = self.scene_frame.camera.as_ref().filter(|_| export || self.scene_frame.view_camera);
+        let c = shot.map_or(&self.camera, |shot| &shot.camera);
         let a = &self.lighting;
         let [r, g, b, roughness, metallic] = match self.material {
             STANDARD_MATERIAL => [a.color[0], a.color[1], a.color[2], a.roughness, a.metallic],
@@ -2468,7 +1843,8 @@ impl App {
         uniforms[LIGHTING_UNIFORM_OFFSET..PATH_UNIFORM_OFFSET].copy_from_slice(&[
             environment[0], environment[1], environment[2], 2.0 * half_angle_sine.powi(2),
         ]);
-        let environment_style = if a.environment == HDRI_ENVIRONMENT && self.hdri.is_none() { 0 } else { a.environment };
+        let have_hdr = self.scene_frame.light_hdr.is_some() || (self.scene_frame.camera.is_none() && self.hdri.is_some());
+        let environment_style = if a.environment == HDRI_ENVIRONMENT && !have_hdr { 0 } else { a.environment };
         uniforms[PATH_UNIFORM_OFFSET..PATH_UNIFORM_OFFSET + 6].copy_from_slice(&[
             flag(a.path_traced), environment_style as f32, a.environment_rotation.to_radians(),
             a.bounces as f32, flag(a.show_environment), 0.0,
@@ -2489,6 +1865,34 @@ impl App {
         let [blades, rotation] = self.effects.bokeh();
         uniforms[BOKEH_UNIFORM_OFFSET..BOKEH_UNIFORM_OFFSET + 2].copy_from_slice(&[blades, rotation.to_radians()]);
         uniforms[PIXEL_SAMPLING_UNIFORM] = self.pixel_sampling.uniform();
+        let film = self.scene_frame.film.as_ref();
+        uniforms[SCENE_OPTIONS_UNIFORM..SCENE_OPTIONS_UNIFORM + 4].copy_from_slice(&[
+            shot.and_then(|camera| camera.ortho_scale).map_or(0.0, |height| height.clamp(0.001, 100.0) * 0.5),
+            flag(export && film.is_some_and(|film| film.transparent)),
+            self.scene_frame.grade.code(),
+            match self.scene_frame.precision {
+                graph_workspace::scene::Precision::Fp32 => 1.0,
+                _ => 0.0,
+            },
+        ]);
+        uniforms[SCENE_COLOR_UNIFORM..GRAPH_PARAMETER_OFFSET].copy_from_slice(&self.scene_frame.grade.uniforms());
+        if let Some(film) = film {
+            uniforms[SCENE_CROP_UNIFORM..SCENE_CROP_UNIFORM + 4].copy_from_slice(&film.crop);
+        }
+        if self.scene_frame.camera.is_some() {
+            uniforms[SCENE_BACKGROUND_UNIFORM..SCENE_BACKGROUND_UNIFORM + 4].copy_from_slice(&[
+                self.scene_frame.background_studio as f32, self.scene_frame.background_rotation.to_radians(),
+                self.scene_frame.background_gain, if self.scene_frame.background_display_color { 2.0 } else { 1.0 },
+            ]);
+        }
+        if let Some(graph) = self.renderer.as_ref().and_then(|renderer| renderer.viewport.graph.as_ref()) {
+            uniforms[9] = graph_render::GRAPH_ID;
+            uniforms[6] = 0.0;
+            if graph.recipe.owns_mutation {
+                uniforms[96..98].copy_from_slice(&[1.0, 0.0]);
+            }
+            uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&graph.recipe.parameters);
+        }
         uniforms
     }
 
@@ -2554,37 +1958,21 @@ impl App {
         values
     }
 
+    #[cfg(test)]
     fn preset_text(&self) -> String {
         let values = self.preset_values().into_iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n");
-        match &self.hdri {
+        match self.hdri.as_ref().filter(|asset| !asset.embedded) {
             Some(asset) => format!("HDRI={}\n{values}", asset.path.display()),
             None => values,
         }
     }
+    #[cfg(test)]
     fn save_preset(&mut self, path: impl AsRef<std::path::Path>) -> bool {
         match std::fs::write(path, self.preset_text()) { Ok(()) => { self.preset_status = "Preset saved; capturing preview".into(); true }, Err(e) => { self.preset_status = format!("Save failed: {e}"); false } }
     }
-    fn load_preset(&mut self, path: impl AsRef<std::path::Path>) {
-        let result = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|text| {
-            let mut lines = text.lines();
-            let hdri = lines.clone().next().and_then(|line| line.strip_prefix("HDRI=")).map(std::path::PathBuf::from);
-            if hdri.is_some() { lines.next(); }
-            let mut v: Vec<f32> = lines.map(str::parse).collect::<Result<_, _>>().map_err(|_| "Invalid preset values".to_string())?;
-            // A previous version wrote the sample count twice, including once
-            // before lighting. Accept those files without changing them.
-            if v.len() == 36 && v[21] == v[35] { v.remove(21); }
-            let material = v.get(11).copied().unwrap_or(-1.0);
-            let valid_material = (0.0..LEGACY_MATERIAL_DEFAULTS.len() as f32).contains(&material)
-                || (v.len() >= PRESET_SIERPINSKI_FIELDS && material == MATCAP_MATERIAL as f32);
-            if !matches!(v.len(), 17..=21 | 33..=35 | 43 | 45..=48 | 52 | 55 | 58 | 60 | 63 | 74 | 79 | 95 | BASE_PRESET_FIELDS | CASCADE_PRESET_FIELDS | PRESET_LIGHT_FLAGS | PRESET_ENVIRONMENT_FIELDS | PRESET_PATH_FIELDS | PRESET_MOVING_SAMPLES | PRESET_MOVING_BOUNCES | PRESET_SURFACE_FIELDS | PRESET_PRINCIPLED_FIELDS | PRESET_MATCAP_FIELDS | PRESET_SIERPINSKI_FIELDS | PRESET_FOUR_BRANCH_FIELDS | PRESET_BOKEH_FIELDS | PRESET_VALUE_COUNT)
-                || v.iter().any(|x| !x.is_finite())
-                || !valid_material
-                || material.fract() != 0.0
-            {
-                return Err("Invalid preset".into());
-            }
-            Ok((v, hdri))
-        });
+    fn load_preset(&mut self, path: impl AsRef<std::path::Path>) -> bool {
+        let result = std::fs::read_to_string(path).map_err(|e| e.to_string())
+            .and_then(|text| legacy_preset::parse(&text));
         match result {
             Ok((v, hdri)) => {
                 self.restore_scene(&v);
@@ -2601,13 +1989,16 @@ impl App {
                 } else {
                     self.set_hdri(None);
                 }
+                true
             }
-            Err(e) => self.preset_status = format!("Load failed: {e}"),
+            Err(e) => {
+                self.preset_status = format!("Load failed: {e}");
+                false
+            }
         }
     }
 
-    fn restore_scene(&mut self, v: &[f32]) {
-        self.camera.position = [v[0], v[1], v[2]]; self.camera.velocity = [0.0; 3]; self.camera.yaw = v[3]; self.camera.speed = v[5].clamp(0.001, 100.0);
+    fn restore_formula(&mut self, v: &[f32]) {
         self.slice = (v[6] != 0.0).then_some(v[7].clamp(-2.0, 2.0)); self.power = v[8].clamp(2.0, 23.0); self.fractal = match (v.len(), Fractal::from_value(v[9])) {
             (58.., Some(Fractal::Menger)) => Fractal::Menger,
             (95.., Some(formula @ (Fractal::Kifs | Fractal::AmazingSurface))) => formula,
@@ -2616,9 +2007,40 @@ impl App {
             (PRESET_BOKEH_FIELDS.., Some(Fractal::FourBranch)) => Fractal::FourBranch,
             (_, Some(Fractal::Mandelbulb)) => Fractal::Mandelbulb,
             _ => Fractal::Mandelbox,
-        }; self.diagnostic = v[10] != 0.0; self.material = (v[11] as u32).min(MATCAP_MATERIAL); self.ao = v[12] != 0.0; self.ao_strength = v[13].clamp(*AO_STRENGTH_RANGE.start(), *AO_STRENGTH_RANGE.end()); self.ao_radius = v[14].clamp(0.0001, 2.0); self.exposure = v[15].clamp(-5.0, 5.0); self.normal_smoothing = v[16].clamp(*SMOOTHNESS.start(), *SMOOTHNESS.end()); self.quality = v.get(17).copied().unwrap_or(1.0).clamp(*DETAIL_QUALITY.start(), *DETAIL_QUALITY.end()); self.distant_filter = v.get(19).copied().unwrap_or(2.0).clamp(0.5, 4.0);
+        };
+        self.mandelbox_parameters = MandelboxParameters::from_preset(v.get(48..52).unwrap_or_default());
+        self.mandelbulb_parameters = MandelbulbParameters::from_preset(v.get(52..55).unwrap_or_default());
+        self.menger_parameters = MengerParameters::from_preset(v.get(55..v.len().min(60)).unwrap_or_default());
+        self.mutation = MutationStage::from_preset(v.get(63..v.len().min(79)).unwrap_or_default());
+        self.sierpinski = SierpinskiParameters::from_preset(v.get(PRESET_SIERPINSKI_FIELDS));
+        self.mutation.sierpinski = SierpinskiParameters::from_preset(v.get(PRESET_SIERPINSKI_FIELDS + 1));
+        self.orbit_depths = OrbitDepths::from_preset(v.get(PRESET_ORBIT_DEPTH_FIELDS..PRESET_ORBIT_DEPTH_FIELDS + 4));
+        self.mutation.orbit_depths = OrbitDepths::from_preset(v.get(PRESET_ORBIT_DEPTH_FIELDS + 4..PRESET_ORBIT_DEPTH_FIELDS + 8));
+        self.four_branch = FourBranchParameters::from_preset(v.get(PRESET_FOUR_BRANCH_FIELDS..PRESET_FOUR_BRANCH_FIELDS + 4));
+        self.mutation.four_branch = FourBranchParameters::from_preset(v.get(PRESET_FOUR_BRANCH_FIELDS + 4..PRESET_FOUR_BRANCH_FIELDS + 8));
+        self.fold_parameters = FoldParameters::from_preset(v.get(79..87).unwrap_or_default(), v.get(95..99).unwrap_or_default());
+        self.mutation.fold_parameters = FoldParameters::from_preset(v.get(87..95).unwrap_or_default(), v.get(99..103).unwrap_or_default());
+        let count = v.get(BASE_PRESET_FIELDS).copied().unwrap_or(0.0) as usize;
+        self.extra_mutations = v.get(BASE_PRESET_FIELDS + 1..).unwrap_or_default()
+            .chunks_exact(MUTATION_PRESET_FIELDS).take(count.min(MAX_MUTATIONS - 1)).enumerate().map(|(index, values)| {
+                let mut stage = MutationStage::from_preset(&values[..16]);
+                stage.fold_parameters = FoldParameters::from_preset(&values[16..24], &values[24..]);
+                stage.sierpinski = SierpinskiParameters::from_preset(v.get(PRESET_SIERPINSKI_FIELDS + 2 + index));
+                let offset = PRESET_ORBIT_DEPTH_FIELDS + 4 * (index + 2);
+                stage.orbit_depths = OrbitDepths::from_preset(v.get(offset..offset + 4));
+                let offset = PRESET_FOUR_BRANCH_FIELDS + 4 * (index + 2);
+                stage.four_branch = FourBranchParameters::from_preset(v.get(offset..offset + 4));
+                stage
+            }).collect();
+        self.base_weight = v.get(CASCADE_PRESET_FIELDS + 1).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    }
+
+    fn restore_scene(&mut self, v: &[f32]) {
+        self.camera.position = [v[0], v[1], v[2]]; self.camera.velocity = [0.0; 3]; self.camera.yaw = v[3]; self.camera.speed = v[5].clamp(0.001, 100.0);
+        self.restore_formula(v);
+        self.diagnostic = v[10] != 0.0; self.material = (v[11] as u32).min(MATCAP_MATERIAL); self.ao = v[12] != 0.0; self.ao_strength = v[13].clamp(*AO_STRENGTH_RANGE.start(), *AO_STRENGTH_RANGE.end()); self.ao_radius = v[14].clamp(*AO_RADIUS_RANGE.start(), *AO_RADIUS_RANGE.end()); self.exposure = v[15].clamp(-5.0, 5.0); self.normal_smoothing = v[16].clamp(*SMOOTHNESS.start(), *SMOOTHNESS.end()); self.quality = v.get(17).copied().unwrap_or(1.0).clamp(*DETAIL_QUALITY.start(), *DETAIL_QUALITY.end()); self.distant_filter = v.get(19).copied().unwrap_or(2.0).clamp(0.5, 4.0);
         if v.len() >= 33 {
-            self.lighting = Lighting { color: [v[21].clamp(0.0,1.0), v[22].clamp(0.0,1.0), v[23].clamp(0.0,1.0)], roughness: v[24].clamp(0.05,1.0), metallic: v[25].clamp(0.0,1.0), light_color: [v[26].clamp(0.0,1.0),v[27].clamp(0.0,1.0),v[28].clamp(0.0,1.0)], azimuth: v[29].clamp(-std::f32::consts::PI,std::f32::consts::PI), elevation: v[30].clamp(-1.55,1.55), intensity: v[31].clamp(0.0,4.0), ..Lighting::default() };
+            self.lighting = Lighting { color: [v[21].clamp(0.0,1.0), v[22].clamp(0.0,1.0), v[23].clamp(0.0,1.0)], roughness: v[24].clamp(0.05,1.0), metallic: v[25].clamp(0.0,1.0), light_color: [v[26].clamp(0.0,1.0),v[27].clamp(0.0,1.0),v[28].clamp(0.0,1.0)], azimuth: v[29].clamp(-std::f32::consts::PI,std::f32::consts::PI), elevation: v[30].clamp(-1.55,1.55), intensity: v[31].clamp(0.0,10.0), ..Lighting::default() };
         } else {
             self.lighting = Lighting::default();
         }
@@ -2685,35 +2107,10 @@ impl App {
         };
         self.contrast = v.get(47).copied().unwrap_or(legacy_contrast)
             .clamp(*CONTRAST_RANGE.start(), *CONTRAST_RANGE.end());
-        self.mandelbox_parameters = MandelboxParameters::from_preset(v.get(48..52).unwrap_or_default());
-        self.mandelbulb_parameters = MandelbulbParameters::from_preset(v.get(52..55).unwrap_or_default());
-        self.menger_parameters = MengerParameters::from_preset(v.get(55..v.len().min(60)).unwrap_or_default());
         self.background_color = match v.get(60..63) {
             Some([r, g, b]) => [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)],
             _ => DEFAULT_BACKGROUND,
         };
-        self.mutation = MutationStage::from_preset(v.get(63..v.len().min(79)).unwrap_or_default());
-        self.sierpinski = SierpinskiParameters::from_preset(v.get(PRESET_SIERPINSKI_FIELDS));
-        self.mutation.sierpinski = SierpinskiParameters::from_preset(v.get(PRESET_SIERPINSKI_FIELDS + 1));
-        self.orbit_depths = OrbitDepths::from_preset(v.get(PRESET_ORBIT_DEPTH_FIELDS..PRESET_ORBIT_DEPTH_FIELDS + 4));
-        self.mutation.orbit_depths = OrbitDepths::from_preset(v.get(PRESET_ORBIT_DEPTH_FIELDS + 4..PRESET_ORBIT_DEPTH_FIELDS + 8));
-        self.four_branch = FourBranchParameters::from_preset(v.get(PRESET_FOUR_BRANCH_FIELDS..PRESET_FOUR_BRANCH_FIELDS + 4));
-        self.mutation.four_branch = FourBranchParameters::from_preset(v.get(PRESET_FOUR_BRANCH_FIELDS + 4..PRESET_FOUR_BRANCH_FIELDS + 8));
-        self.fold_parameters = FoldParameters::from_preset(v.get(79..87).unwrap_or_default(), v.get(95..99).unwrap_or_default());
-        self.mutation.fold_parameters = FoldParameters::from_preset(v.get(87..95).unwrap_or_default(), v.get(99..103).unwrap_or_default());
-        let count = v.get(BASE_PRESET_FIELDS).copied().unwrap_or(0.0) as usize;
-        self.extra_mutations = v.get(BASE_PRESET_FIELDS + 1..).unwrap_or_default()
-            .chunks_exact(MUTATION_PRESET_FIELDS).take(count.min(MAX_MUTATIONS - 1)).enumerate().map(|(index, values)| {
-                let mut stage = MutationStage::from_preset(&values[..16]);
-                stage.fold_parameters = FoldParameters::from_preset(&values[16..24], &values[24..]);
-                stage.sierpinski = SierpinskiParameters::from_preset(v.get(PRESET_SIERPINSKI_FIELDS + 2 + index));
-                let offset = PRESET_ORBIT_DEPTH_FIELDS + 4 * (index + 2);
-                stage.orbit_depths = OrbitDepths::from_preset(v.get(offset..offset + 4));
-                let offset = PRESET_FOUR_BRANCH_FIELDS + 4 * (index + 2);
-                stage.four_branch = FourBranchParameters::from_preset(v.get(offset..offset + 4));
-                stage
-            }).collect();
-        self.base_weight = v.get(CASCADE_PRESET_FIELDS + 1).copied().unwrap_or(1.0).clamp(0.0, 1.0);
         self.picking_focus = false;
         self.focus_status.clear();
     }
@@ -2731,7 +2128,7 @@ impl ApplicationHandler<startup::Event> for App {
         let icon = winit::window::Icon::from_rgba(icon.into_raw(), width, height)
             .expect("Create the application icon");
         let attributes = Window::default_attributes()
-            .with_title(format!("{APP_NAME} - Starting graphics"))
+            .with_title(self.project_title())
             .with_inner_size(winit::dpi::LogicalSize::new(960, 960))
             .with_window_icon(Some(icon.clone()));
         #[cfg(target_os = "windows")]
@@ -2761,19 +2158,17 @@ impl ApplicationHandler<startup::Event> for App {
                     self.egui_ctx.clone(), egui::ViewportId::ROOT, &*window,
                     Some(window.scale_factor() as f32), window.theme(), None,
                 ));
-                if let Err(error) = self.presets.scan() {
-                    self.preset_status = format!("Could not read presets: {error}");
-                }
+                install_interface_font(&self.egui_ctx);
                 self.last_frame = Instant::now();
                 self.observe_history(false);
-                window.set_title(&self.fractal_title());
-                println!("Startup: viewer ready");
+                let elapsed = self.startup.started.map_or(0.0, |started| started.elapsed().as_secs_f64());
+                println!("Startup: viewer ready after {elapsed:.2}s");
                 println!("WASD: fly | E/Q: up/down | right mouse: look | wheel: speed | R: reset | C: bulb section | Up/Down: section | Page Up/Down: bulb power");
             }
         }
         window.request_redraw();
     }
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, mut event: WindowEvent) {
         if self.renderer.is_none() {
             let Some(window) = self.window.as_ref() else { return; };
             match event {
@@ -2789,6 +2184,35 @@ impl ApplicationHandler<startup::Event> for App {
                 _ => {}
             }
             return;
+        }
+        if let Some(window) = &self.window {
+            match &mut event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    *position = self.graph_workspace.track_cursor(window, *position, self.egui_ctx.pixels_per_point());
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    self.graph_workspace.end_graph_drag(window);
+                }
+                WindowEvent::MouseInput { state, button: MouseButton::Middle, .. } => {
+                    let handled = match state {
+                        ElementState::Pressed if !self.about.open && !self.looking => {
+                            self.graph_workspace.begin_canvas_grab(window, &self.egui_ctx)
+                        }
+                        ElementState::Released => self.graph_workspace.end_pan_grab(window),
+                        _ => false,
+                    };
+                    if handled {
+                        window.request_redraw();
+                        return;
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => self.graph_workspace.forget_cursor(window),
+                WindowEvent::Focused(false) => {
+                    self.graph_workspace.end_canvas_grab(window, false);
+                    self.graph_workspace.forget_cursor(window);
+                }
+                _ => {}
+            }
         }
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
             self.modifiers = modifiers.state();
@@ -2823,13 +2247,38 @@ impl ApplicationHandler<startup::Event> for App {
             self.camera.velocity = [0.0; 3];
             self.observe_history(false);
         }
+        let graph_pointer = self.pointer_in_graph_viewport();
         if let (Some(window), Some(state)) = (&self.window, &mut self.egui_state) {
+            #[cfg(windows)]
+            let graph_pointer = if let WindowEvent::MouseWheel { device_id, .. } = &event
+                && let Some(position) = cursor_in_window(window)
+            {
+                let size = window.inner_size();
+                if position.x < 0.0 || position.y < 0.0
+                    || position.x >= f64::from(size.width) || position.y >= f64::from(size.height)
+                {
+                    return;
+                }
+                // Windows can send a wheel event before the next cursor-move event.
+                let _ = state.on_window_event(window, &WindowEvent::CursorMoved { device_id: *device_id, position });
+                let point = position.to_logical::<f32>(
+                    window.scale_factor() * f64::from(self.egui_ctx.zoom_factor()),
+                );
+                self.graph_workspace.viewport.is_some_and(|rect| rect.contains(egui::pos2(point.x, point.y)))
+                    && !self.egui_ctx.is_using_pointer()
+            } else {
+                graph_pointer
+            };
             let response = state.on_window_event(window, &event);
             // egui reports that RedrawRequested itself needs repainting; asking
             // for another redraw here would make the viewport render forever.
             if response.repaint && !matches!(event, WindowEvent::RedrawRequested) { window.request_redraw(); }
             if text_history_shortcut { return; }
-            if (response.consumed || self.about.open) && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
+            if matches!(event, WindowEvent::MouseWheel { .. }) && !graph_pointer {
+                return;
+            }
+            let viewport_mouse = graph_pointer && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
+            if ((response.consumed && !viewport_mouse) || self.about.open) && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
                 if let WindowEvent::KeyboardInput { ref event, .. } = event { if event.state == ElementState::Released { if let PhysicalKey::Code(key) = event.physical_key { self.keys.remove(&key); } } }
                 if matches!(event, WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. }) { self.looking = false; }
                 return;
@@ -2860,8 +2309,8 @@ impl ApplicationHandler<startup::Event> for App {
                         if key == KeyCode::KeyO && !event.repeat { self.ao = !self.ao; println!("Ambient occlusion: {}", if self.ao { "ON" } else { "OFF" }); }
                         if key == KeyCode::KeyI { self.ao_strength = (self.ao_strength + 0.1).min(*AO_STRENGTH_RANGE.end()); self.ao = true; }
                         if key == KeyCode::KeyK { self.ao_strength = (self.ao_strength - 0.1).max(*AO_STRENGTH_RANGE.start()); self.ao = true; }
-                        if key == KeyCode::KeyU { self.ao_radius = (self.ao_radius * 1.25).min(2.0); self.ao = true; }
-                        if key == KeyCode::KeyJ { self.ao_radius = (self.ao_radius / 1.25).max(0.0001); self.ao = true; }
+                        if key == KeyCode::KeyU { self.ao_radius = (self.ao_radius * 1.25).min(*AO_RADIUS_RANGE.end()); self.ao = true; }
+                        if key == KeyCode::KeyJ { self.ao_radius = (self.ao_radius / 1.25).max(*AO_RADIUS_RANGE.start()); self.ao = true; }
                         if matches!(key, KeyCode::KeyI | KeyCode::KeyK | KeyCode::KeyU | KeyCode::KeyJ) {
                             println!("AO strength: {:.1}, radius: {:.4}", self.ao_strength, self.ao_radius);
                         }
@@ -2879,18 +2328,6 @@ impl ApplicationHandler<startup::Event> for App {
                             if key == KeyCode::ArrowUp { *z = (*z + 0.05).min(2.0); }
                             if key == KeyCode::ArrowDown { *z = (*z - 0.05).max(-2.0); }
                         }
-                        if let Some(window) = &self.window {
-                            if matches!(key, KeyCode::KeyN | KeyCode::KeyB) { window.set_title(&format!("{APP_NAME} - Surface shading smoothness {:.6}", self.normal_smoothing)); }
-                            else if matches!(key, KeyCode::KeyZ | KeyCode::KeyX) { window.set_title(&format!("{APP_NAME} - Exposure {:+.2} EV", self.exposure)); }
-                            else if matches!(key, KeyCode::KeyI | KeyCode::KeyK | KeyCode::KeyU | KeyCode::KeyJ) { window.set_title(&format!("{APP_NAME} - AO strength {:.1} | radius {:.4}", self.ao_strength, self.ao_radius)); }
-                            else if self.section_active() {
-                                window.set_title(&format!("{APP_NAME} - Section z={:.2} | power {:.0} | C: close", self.slice.unwrap_or_default(), self.power));
-                            } else if self.fractal == Fractal::Mandelbulb && matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
-                                window.set_title(&format!("{APP_NAME} - Mandelbulb | power {:.0} | Page Up/Down", self.power));
-                            } else {
-                                window.set_title(&self.fractal_title());
-                            }
-                        }
                     } else { self.keys.remove(&key); }
                     if let Some(window) = &self.window { window.request_redraw(); }
                 }
@@ -2902,31 +2339,50 @@ impl ApplicationHandler<startup::Event> for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let delta = match delta { MouseScrollDelta::LineDelta(_, y) => y, MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 100.0 };
                 self.camera.speed = (self.camera.speed * (delta * 0.2).exp()).clamp(0.001, 100.0);
-                if self.slice.is_none() { if let Some(window) = &self.window { window.set_title(&format!("{APP_NAME} - speed {:.3}", self.camera.speed)); } }
+                if let Some(window) = &self.window { window.request_redraw(); }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if !self.graph_workspace.canvas_grabbing() {
+                    self.graph_workspace.cancel_pointer_drag();
+                }
                 if let Some(window) = &self.window { window.request_redraw(); }
             }
             WindowEvent::Focused(false) => {
                 self.keys.clear();
                 self.looking = false;
+                self.graph_workspace.cancel_pointer_drag();
                 self.modifiers = winit::keyboard::ModifiersState::empty();
                 if let Some(window) = &self.window { window.request_redraw(); }
             }
             WindowEvent::RedrawRequested => {
+                // Take finished CPU frames first: the early return below must not delay them.
+                self.cpu_viewport.poll(&self.egui_ctx);
                 if let Some(renderer) = &mut self.renderer {
-                    if let Some(Some(stats)) = renderer.poll_viewport_work() {
+                    if let Some(Some(stats)) = renderer.viewport.poll_viewport_work() {
                         self.adaptive_viewport.observe(stats);
                     }
-                    if renderer.viewport_in_flight.is_some() { renderer.poll_redraw = true; return; }
-                    renderer.poll_redraw = false;
-                    renderer.poll_noise_sampling();
-                    renderer.poll_viewport_denoise();
+                    if renderer.viewport.viewport_in_flight.is_some() { renderer.viewport.poll_redraw = true; return; }
+                    renderer.viewport.poll_redraw = false;
+                    renderer.viewport.poll_noise_sampling();
+                    renderer.viewport.poll_viewport_denoise();
                 }
-                if let Some(job) = &self.render_job {
+                if let Some(job) = &mut self.render_job {
                     let mut finished = None;
                     while let Ok(update) = job.receiver.try_recv() {
                         match update {
-                            export::Update::Progress(p) => self.output.progress = p,
+                            export::Update::Compiling(fraction) => {
+                                job.compiling = true;
+                                self.output.progress = fraction;
+                                self.output.status = "Compiling PNG shaders".into();
+                            }
+                            export::Update::Progress(p) => {
+                                job.compiling = false;
+                                self.output.progress = p;
+                                self.output.status = if p >= 1.0 { "Saving PNG" } else { "Rendering PNG" }.into();
+                            }
                             export::Update::Denoising(backend) => {
+                                job.compiling = false;
+                                self.output.progress = 1.0;
                                 self.output.progress = 1.0;
                                 self.output.status = format!("Denoising PNG on {}…", backend.label());
                             }
@@ -2942,26 +2398,52 @@ impl ApplicationHandler<startup::Event> for App {
                 let frame_interval = now.duration_since(self.last_frame).as_secs_f32();
                 let dt = frame_interval.min(0.05);
                 self.last_frame = now;
-                let mut moving = self.camera.update(&self.keys, dt);
+                let keys = std::mem::take(&mut self.keys);
+                let mut moving = self.navigate_view(|view| view.update(&keys, dt));
+                self.keys = keys;
+                if (moving || self.looking) && !self.camera_locked_to_view() {
+                    self.scene_frame.view_camera = false;
+                }
                 let window = self.window.as_ref().unwrap().clone();
+                let loading_preset = self.graph_workspace.loading_preset;
                 let input = self.egui_state.as_mut().unwrap().take_egui_input(&window);
                 let ctx = self.egui_ctx.clone();
-                let panels = (self.left_open, self.right_open);
-                let previous_fractal = self.fractal;
                 let output = ctx.run(input, |ctx| {
                     self.ui(ctx);
                     self.update_render_frame(ctx);
                 });
-                if panels != (self.left_open, self.right_open) { window.request_redraw(); }
+                // Preset loading can replace the render graph during this UI pass.
+                let cpu_viewport = self.uses_cpu_viewport();
+                let was_preparing = self.graph_workspace.is_preparing_render();
+                if let Some(renderer) = &mut self.renderer
+                    && self.graph_workspace.update_renderer(&mut renderer.viewport, window.clone(), !cpu_viewport)
+                {
+                    renderer.viewport.preview_dimensions = None;
+                    self.last_scene.clear();
+                    window.request_redraw();
+                }
+                let preparing_render = self.graph_workspace.is_preparing_render();
+                if preparing_render != was_preparing { window.request_redraw(); }
+                self.ui_deadline = output.viewport_output.get(&egui::ViewportId::ROOT)
+                    .and_then(|viewport| Instant::now().checked_add(viewport.repaint_delay));
                 if let Some(point) = self.focus_point.take() {
                     let mut uniforms = self.camera_uniforms([self.output.width as f32, self.output.height as f32], Some(0), [0.0; 4], false);
                     uniforms[11] = 0.0;
-                    if let Some(depth) = self.renderer.as_ref().and_then(|renderer| Renderer::pick_focus(&renderer.device, &renderer.queue, &renderer.camera_buffer, &renderer.focus_pipeline, &renderer.focus_bind, uniforms, point)) {
+                    if let Some(depth) = self.viewport_focus(uniforms, point) {
                         self.effects.focus = depth;
+                        self.graph_workspace.set_scene_focus(depth);
                         self.focus_status = format!("Focused at {depth:.5}");
                     } else {
                         self.focus_status = "No surface found at that point.".into();
                     }
+                    window.request_redraw();
+                }
+                if let Some(uv) = self.graph_workspace.pick_uv.take() {
+                    let mut uniforms = self.camera_uniforms([self.output.width as f32, self.output.height as f32], Some(0), [0.0; 4], false);
+                    uniforms[11] = 0.0;
+                    let point = self.viewport_focus(uniforms, uv)
+                        .map(|depth| camera_effects::world_point_at_depth(&uniforms, uv, depth));
+                    self.graph_workspace.accept_point(point);
                     window.request_redraw();
                 }
                 let dragging = ctx.input(|input| input.pointer.primary_down());
@@ -2970,46 +2452,59 @@ impl ApplicationHandler<startup::Event> for App {
                     moving = false;
                     window.request_redraw();
                 }
-                if self.fractal != previous_fractal { window.set_title(&self.fractal_title()); }
-                self.egui_state.as_mut().unwrap().handle_platform_output(&window, output.platform_output.clone());
+                let title = self.project_title();
+                if self.displayed_title != title {
+                    window.set_title(&title);
+                    self.displayed_title = title;
+                }
+                self.graph_workspace.begin_graph_drag(&window);
+                let mut platform_output = output.platform_output.clone();
+                if self.graph_workspace.hide_grab_cursor() {
+                    platform_output.cursor_icon = egui::CursorIcon::None;
+                }
+                self.egui_state.as_mut().unwrap().handle_platform_output(&window, platform_output);
                 if std::mem::take(&mut self.start_export) && self.render_job.is_none() {
-                    if let Some(renderer) = &self.renderer {
-                        let uniforms = self.camera_uniforms([self.output.width as f32, self.output.height as f32], None, [0.0; 4], true);
-                        let request = export::Request {
-                            width: self.output.width.clamp(64,8192), height: self.output.height.clamp(64,8192),
-                            samples: self.output.samples, noise: self.output.render_noise,
-                            time_limit: Duration::from_secs_f32(self.output.time_limit.max(0.0).min(86400.0)),
-                            denoise: self.output.denoise, uniforms, environment: self.environment_texture().cloned(),
-                        };
-                        let (sender, receiver) = std::sync::mpsc::channel();
-                        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        export::spawn(renderer.device.clone(), renderer.queue.clone(), renderer.export_pipelines.clone(), request, cancel.clone(), sender, window.clone());
-                        self.render_job = Some(RenderJob { receiver, cancel });
-                        self.output.progress = 0.0; self.output.status = "Rendering…".into();
-                        window.request_redraw();
-                    }
+                    self.begin_export(window.clone());
                 }
                 let size = window.inner_size();
                 let screen = ctx.screen_rect();
                 let frame = self.frame.unwrap_or(screen);
+                let viewport_visible = !cpu_viewport && self.graph_workspace.viewport.is_some()
+                    && self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.graph.is_some());
+                let pointer_on_editor = !self.pointer_in_graph_viewport();
+                let editor_input = pointer_on_editor && ctx.input(|input| {
+                    input.pointer.any_down() || input.pointer.any_released() || input.raw_scroll_delta != egui::Vec2::ZERO
+                });
+                let dragging_node = self.graph_workspace.dragging_node();
+                let pause_refinement = (editor_input && !dragging_node) || ctx.memory(|memory| memory.any_popup_open());
+                if editor_input && !ctx.input(|input| input.pointer.any_down()) {
+                    window.request_redraw();
+                }
                 let projection = camera_effects::viewport_projection(screen, frame);
                 let mut scene = self.viewport_scene(size, projection);
+                let render_region = self.frame.filter(|_| self.scene_frame.camera.as_ref().is_some_and(|camera| camera.render_region))
+                    .map(|frame| {
+                        let min = (frame.min - screen.min) / screen.size();
+                        let max = (frame.max - screen.min) / screen.size();
+                        [min.x, min.y, max.x, max.y]
+                    });
+                scene.push(flag(render_region.is_some()));
                 let target = self.still_sample_target();
                 scene.push(target as f32);
-                let denoise_viewport = if !self.diagnostic && !self.section_active() { self.output.viewport_denoise } else { None };
+                let denoise_viewport = if viewport_visible && render_region.is_none() && !self.diagnostic && !self.section_active() { self.output.viewport_denoise } else { None };
                 scene.push(match denoise_viewport { None => 0.0, Some(denoise::Backend::Cpu) => 1.0, Some(denoise::Backend::Gpu) => 2.0 });
                 let viewport_noise = self.output.viewport_noise;
-                let noise_plan = if !self.diagnostic && !self.section_active() {
+                let noise_plan = if viewport_visible && render_region.is_none() && !self.diagnostic && !self.section_active() {
                     viewport_noise.plan(target).filter(|_| self.renderer.as_mut().is_some_and(|renderer| {
-                        renderer.prepare_noise_sampling(denoise_viewport.is_some(), window.clone())
+                        renderer.viewport.prepare_noise_sampling(denoise_viewport.is_some(), { let window = window.clone(); move || window.request_redraw() })
                     }))
                 } else { None };
                 scene.extend([flag(noise_plan.is_some()), viewport_noise.threshold, viewport_noise.min_samples as f32]);
-                let wants_guiding = self.output.intelligent_sampling && !viewport_noise.enabled
+                let wants_guiding = viewport_visible && render_region.is_none() && self.output.intelligent_sampling && !viewport_noise.enabled
                     && target >= 3 && !self.diagnostic && !self.section_active();
                 let intelligent_sampling = wants_guiding && self.renderer.as_mut().is_some_and(|renderer| {
                     let wake_window = window.clone();
-                    renderer.prepare_intelligent_sampling(denoise_viewport.is_some(), move || wake_window.request_redraw())
+                    renderer.viewport.prepare_intelligent_sampling(denoise_viewport.is_some(), move || wake_window.request_redraw())
                 });
                 scene.push(flag(intelligent_sampling));
                 let selected_mutation = self.mutation.selected(self.fractal);
@@ -3020,129 +2515,157 @@ impl ApplicationHandler<startup::Event> for App {
                 let path_preview = self.path_traced_preview();
                 let shadows_preview = self.has_directional_shadows() && !self.diagnostic && !self.section_active();
                 let scene_changed = scene != self.last_scene;
-                let editing = scene_changed && dragging && ctx.is_using_pointer()
+                let editing = !dragging_node && scene_changed && dragging && ctx.is_using_pointer()
                     && (mutation_selected || ray_ao_preview || shadows_preview || path_preview);
                 let navigating = moving || self.looking;
                 let interacting = navigating || editing;
-                let environment = self.environment_texture().cloned();
-                let environment_changed = self.renderer.as_ref().is_some_and(|renderer| renderer.environment_view != environment);
+                if cpu_viewport {
+                    let accelerating = [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD, KeyCode::KeyQ, KeyCode::KeyE]
+                        .into_iter().any(|key| self.keys.contains(&key));
+                    let coasting = moving && !accelerating && !self.looking && !editing;
+                    self.update_cpu_viewport(window.clone(), interacting, coasting, output.pixels_per_point);
+                } else {
+                    self.cpu_viewport.clear();
+                }
+                let environment = self.environment_texture();
+                let environment_changed = self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.environment_view != environment);
                 let reset = scene_changed || interacting || environment_changed;
-                if (interacting && !self.viewport_was_interacting)
+                if (interacting && !self.gpu_progress.interacting)
                     || (!interacting && (scene_changed || environment_changed))
                 {
                     self.adaptive_viewport.restart();
                 }
-                if !navigating || !self.viewport_was_interacting { self.navigation_sample = 0; }
-                self.viewport_was_interacting = interacting;
+                if !navigating || !self.gpu_progress.interacting { self.gpu_progress.navigation_sample = 0; }
+                self.gpu_progress.interacting = interacting;
                 if reset {
                     self.last_scene = scene;
-                    self.idle_ready = false;
-                    self.progress_samples = 0;
-                    self.still_timing = StillTiming::default();
-                    self.progress_tile = 0;
-                    self.refine_tiles_per_frame = 1;
-                    self.idle_deadline = None;
+                    self.gpu_progress.reset();
                     if let Some(renderer) = &mut self.renderer {
-                        renderer.noise_pending = None;
-                        renderer.noise_remaining = None;
-                        renderer.noise_tiles = None;
-                        if !viewport_noise.enabled { renderer.noise_buffers = None; }
+                        renderer.viewport.noise_pending = None;
+                        renderer.viewport.noise_remaining = None;
+                        renderer.viewport.noise_tiles = None;
+                        if !viewport_noise.enabled { renderer.viewport.noise_buffers = None; }
                     }
                 }
-                if !interacting && !self.idle_ready && self.idle_deadline.is_none() {
-                    self.idle_deadline = Some(Instant::now() + Duration::from_millis(180));
-                }
-                let progressing = self.idle_ready && !interacting;
+                let progressing = self.gpu_progress.schedule(
+                    viewport_visible && !preparing_render && !interacting, Instant::now(),
+                );
                 let capture_slot = self.capture_slot.take();
                 // Capture a preset from the accumulated image when a still is already visible.
-                let composite_progress = progressing && (capture_slot.is_none() || self.progress_samples > 0);
-                let target = if self.renderer.as_ref().is_some_and(|renderer| renderer.noise_remaining == Some(0)) {
-                    self.progress_samples
+                let mut white_balance_point = self.white_balance_point.take();
+                if cpu_viewport
+                    && let Some(point) = white_balance_point.take()
+                    && let Some(project) = self.graph_workspace.snapshot()
+                {
+                    let screen_point = screen.min + egui::vec2(point[0] * screen.width(), point[1] * screen.height());
+                    let relative = screen_point - frame.min;
+                    let uv = [2.0 * relative.x / frame.width() - 1.0, 1.0 - 2.0 * relative.y / frame.height()];
+                    let frame_size = [frame.width(), frame.height()].map(|side| side * output.pixels_per_point);
+                    let uniforms = self.camera_uniforms(frame_size, Some(0), [0.0; 4], false);
+                    let pixel = [relative.x, relative.y].map(|axis| (axis * output.pixels_per_point) as u32);
+                    let environment = self.environment_texture().as_ref().map(hdri::Environment::cpu);
+                    if let Some(sample) = cpu_render::sample_color(&project, &uniforms, environment.as_ref(), uv, pixel)
+                        && sample.iter().all(|value| value.is_finite())
+                        && color_management::luma(sample) > 0.0001
+                    {
+                        self.graph_workspace.set_white_reference(sample);
+                        window.request_redraw();
+                    }
+                }
+                let composite_progress = progressing && white_balance_point.is_none() && (capture_slot.is_none() || self.gpu_progress.samples > 0);
+                let target = if self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.noise_remaining == Some(0)) {
+                    self.gpu_progress.samples
                 } else { target };
-                let awaiting_noise = self.renderer.as_ref().is_some_and(|renderer| renderer.noise_pending.is_some());
+                let awaiting_noise = self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.noise_pending.is_some());
                 let awaiting_denoise = self.renderer.as_ref().is_some_and(|renderer| {
-                    renderer.viewport_denoise.awaiting_first_preview()
-                        || (self.progress_tile == 0 && renderer.viewport_denoise.snapshot_pending(
-                            self.progress_samples, target, self.output.viewport_denoise_interval))
+                    renderer.viewport.viewport_denoise.awaiting_first_preview()
+                        || (self.gpu_progress.tile == 0 && renderer.viewport.viewport_denoise.snapshot_pending(
+                            self.gpu_progress.samples, target, self.output.viewport_denoise_interval))
                 });
                 // Keep a complete checkpoint until OIDN can take its snapshot.
-                let advance = composite_progress && capture_slot.is_none() && self.progress_samples < target
-                    && !awaiting_denoise && !awaiting_noise;
-                let progress = composite_progress.then_some(self.progress_samples);
+                let advance = composite_progress && capture_slot.is_none() && self.gpu_progress.samples < target
+                    && !awaiting_denoise && !awaiting_noise && !pause_refinement;
+                let hold_preview = preparing_render && capture_slot.is_none() && white_balance_point.is_none()
+                    && self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.preview_dimensions.is_some());
+                let progress = composite_progress.then_some(self.gpu_progress.samples).or(hold_preview.then_some(0));
                 let mut data = self.camera_uniforms([size.width.max(1) as f32, size.height.max(1) as f32], progress, projection, false);
                 if navigating && capture_slot.is_none() && !self.diagnostic {
                     data[MOVING_SAMPLES_UNIFORM] = self.moving_samples as f32;
                     data[MOVING_BOUNCES_UNIFORM] = self.moving_bounces as f32;
-                    data[NAVIGATION_SAMPLE_UNIFORM] = self.navigation_sample as f32;
+                    data[NAVIGATION_SAMPLE_UNIFORM] = self.gpu_progress.navigation_sample as f32;
                 }
                 data[10] = frame.height() * output.pixels_per_point;
-                let preview_divisor = if capture_slot.is_some() && !composite_progress {
-                    4
+                let preview_divisor: f32 = if capture_slot.is_some() && !composite_progress {
+                    4.0
                 } else if self.adaptive_viewport.enabled {
-                    if progressing { 1 } else { self.adaptive_viewport.divisor() }
+                    if progressing { 1.0 } else { self.adaptive_viewport.divisor() }
                 } else if progressing {
-                    if ray_ao_preview { 2 } else { 1 }
+                    if ray_ao_preview { 2.0 } else { 1.0 }
                 } else if ray_ao_preview || path_preview {
-                    4
+                    4.0
                 } else if shadows_preview {
-                    2
+                    2.0
                 } else if mutation_selected || !navigating {
-                    if navigating && !distance_blend { 2 } else { 4 }
+                    if navigating && !distance_blend { 2.0 } else { 4.0 }
                 } else {
-                    1
+                    1.0
                 };
                 let full_size = [size.width.max(1), size.height.max(1)];
-                let render_size = full_size.map(|side| side.div_ceil(preview_divisor));
-                let preview_work = (self.adaptive_viewport.enabled && !progressing && capture_slot.is_none())
+                let render_size = full_size.map(|side| adaptive_viewport::scaled(side, preview_divisor));
+                let preview_work = (viewport_visible && self.adaptive_viewport.enabled && progress.is_none() && capture_slot.is_none())
                     .then_some(adaptive_viewport::PreviewWork {
                         size: render_size, divisor: preview_divisor, samples: data[MOVING_SAMPLES_UNIFORM].max(1.0) as u32,
                     });
                 if preview_work.is_some() {
                     data[18] = (self.quality * 1.25).min(4.0).max(self.quality);
                 }
-                let active_tiles = self.renderer.as_ref().and_then(|renderer| renderer.noise_tiles.as_ref())
+                let active_tiles = self.renderer.as_ref().and_then(|renderer| renderer.viewport.noise_tiles.as_ref())
                     .filter(|_| noise_plan.is_some());
-                let [columns, rows] = noise_sampling::viewport_tile_grid(render_size);
+                let [_, _, region_width, region_height] = gpu_render::region_pixels(render_region, render_size);
+                let [columns, rows] = noise_sampling::viewport_tile_grid([region_width, region_height]);
                 let tile_count = active_tiles.map_or(columns * rows, noise_sampling::ActiveTiles::len);
-                let refine_tiles = advance.then(|| {
-                    if self.progress_tile > 0 || self.progress_samples > 0 {
-                        // Back off quickly on hard tiles. Increase gradually when presentation stays responsive.
-                        if frame_interval > 0.030 {
-                            self.refine_tiles_per_frame = (self.refine_tiles_per_frame / 2).max(1);
-                        } else if frame_interval < 0.023 && self.progress_tile % 8 == 0 {
-                            self.refine_tiles_per_frame = (self.refine_tiles_per_frame + 1).min(MAX_REFINE_TILES_PER_FRAME);
-                        }
-                    }
-                    let end = match active_tiles {
-                        Some(tiles) => tiles.batch_end(self.progress_tile, self.refine_tiles_per_frame),
-                        None => (self.progress_tile + self.refine_tiles_per_frame).min(tile_count),
-                    };
-                    self.progress_tile..end
-                });
+                let refine_tiles = advance.then(|| self.gpu_progress.next_tiles(tile_count, active_tiles, frame_interval));
                 let next_tile = refine_tiles.as_ref().map_or(tile_count, |tiles| tiles.end);
                 let pass_started = advance.then(Instant::now);
+                let hold_gpu_image = cpu_viewport && self.graph_workspace.viewport.is_some() && !self.cpu_viewport.has_image();
                 let capture_result = self.renderer.as_mut().and_then(|renderer| {
-                    renderer.set_environment(environment.as_ref());
-                    renderer.intelligent_sampling.enabled = intelligent_sampling;
-                    renderer.noise_plan = noise_plan;
-                    renderer.viewport_denoise.configure(denoise_viewport, reset);
-                    let ready_to_present = renderer.viewport_denoise.ready_to_present();
+                    renderer.viewport.show_last_viewport_composite = hold_gpu_image;
+                    renderer.viewport.hide_viewport = !viewport_visible;
+                    renderer.viewport.render_region = render_region;
+                    renderer.viewport.white_balance_pixel = white_balance_point;
+                    if !cpu_viewport {
+                        renderer.viewport.set_environment(environment.as_ref());
+                    }
+                    renderer.viewport.intelligent_sampling.enabled = intelligent_sampling;
+                    renderer.viewport.noise_plan = noise_plan;
+                    renderer.viewport.viewport_denoise.configure(denoise_viewport, reset);
+                    let ready_to_present = renderer.viewport.viewport_denoise.ready_to_present();
                     let capture = renderer.render(data, progress, advance, refine_tiles, render_size, output, &ctx,
-                        capture_slot.is_some(), self.adaptive_viewport.enabled, preview_work);
-                    if ready_to_present && !renderer.viewport_denoise.ready_to_present() { window.request_redraw(); }
+                        capture_slot.is_some() && !cpu_viewport, self.adaptive_viewport.enabled, preview_work);
+                    if ready_to_present && !renderer.viewport.viewport_denoise.ready_to_present() { window.request_redraw(); }
                     capture
                 });
+                if let Some(sample) = self.renderer.as_mut().and_then(|renderer| renderer.viewport.white_balance_sample.take())
+                    && sample.iter().all(|v| v.is_finite())
+                    && color_management::luma(sample) > 0.0001
+                {
+                    self.graph_workspace.set_white_reference(sample);
+                    window.request_redraw();
+                }
                 if let Some(slot) = capture_slot {
+                    let capture_result = if cpu_viewport { self.cpu_viewport.image().map(Ok) } else { capture_result };
                     match capture_result.unwrap_or_else(|| Err("Preview unavailable".into())) {
                         Ok(image) => {
-                            let thumb = image::imageops::resize(&image, 200, 140, image::imageops::FilterType::Triangle);
-                            match thumb.save(self.presets.file(slot, "png")) {
-                                Ok(()) => {
-                                    self.presets.preview_saved(slot);
-                                    self.preset_status = "Preset saved".into();
-                                }
-                                Err(e) => self.preset_status = format!("Preset saved; preview failed: {e}"),
-                            }
+                            // The GPU capture is the whole window; the CPU image is already the frame.
+                            let crop = if cpu_viewport { None } else { self.frame };
+                            let thumb = preset_thumbnail(&image, crop, self.egui_ctx.pixels_per_point());
+                            let mut png = Vec::new();
+                            let encoded = thumb.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+                            self.preset_status = match encoded {
+                                Ok(()) if self.graph_workspace.set_preset_preview(slot, png) => "Preset saved".into(),
+                                Ok(()) => "Preset saved; preview failed".into(),
+                                Err(e) => format!("Preset saved; preview failed: {e}"),
+                            };
                         }
                         Err(e) => self.preset_status = format!("Preset saved; preview failed: {e}"),
                     }
@@ -3150,39 +2673,40 @@ impl ApplicationHandler<startup::Event> for App {
                 }
                 let submitted = self.renderer.as_ref().is_some_and(|renderer| renderer.frame_submitted);
                 if submitted && navigating && capture_slot.is_none() {
-                    self.navigation_sample = (self.navigation_sample + self.moving_samples) % 1024;
+                    self.gpu_progress.navigation_sample = (self.gpu_progress.navigation_sample + self.moving_samples) % 1024;
                 }
                 if let Some(started) = pass_started.filter(|_| submitted) {
-                    self.still_timing.started.get_or_insert(started);
-                    if next_tile < tile_count {
-                        self.progress_tile = next_tile;
-                    } else {
-                        self.progress_tile = 0;
-                        self.progress_samples += 1;
-                    }
+                    self.gpu_progress.submitted_tiles(started, next_tile, tile_count);
                 }
-                // Denoise only at the end of a complete pass over the viewport.
-                if denoise_viewport.is_some() && composite_progress && self.progress_tile == 0 {
+                self.gpu_progress.update_fraction(progressing, tile_count, target);
+                if denoise_viewport.is_some() && composite_progress && self.gpu_progress.tile == 0 {
                     if let Some(renderer) = &mut self.renderer {
                         let wake_window = window.clone();
-                        if renderer.viewport_denoise.start(&renderer.device, &renderer.queue, &renderer.accumulation, render_size,
-                            self.progress_samples, target, self.output.viewport_denoise_interval, move || wake_window.request_redraw())
+                        if renderer.viewport.viewport_denoise.start(&renderer.viewport.device, &renderer.viewport.queue, &renderer.viewport.accumulation, render_size,
+                            self.gpu_progress.samples, target, self.output.viewport_denoise_interval, move || wake_window.request_redraw())
                         {
                             window.request_redraw();
                         }
                     }
                 }
-                if composite_progress && submitted && self.progress_tile == 0 && self.progress_samples == target {
+                if composite_progress && submitted && self.gpu_progress.tile == 0 && self.gpu_progress.samples == target {
                     if let Some(renderer) = &self.renderer {
-                        let denoiser = &renderer.viewport_denoise;
+                        let denoiser = &renderer.viewport.viewport_denoise;
                         let final_image = denoise_viewport.is_none() || denoiser.error.is_some()
                             || denoiser.presented.as_ref().is_some_and(|frame| frame.samples == target);
-                        if final_image && renderer.noise_pending.is_none() {
-                            self.still_timing.finish(&renderer.queue);
+                        if final_image && renderer.viewport.noise_pending.is_none() {
+                            self.gpu_progress.finish(&renderer.viewport.queue);
                         }
                     }
                 }
                 if moving || advance || awaiting_noise || (self.adaptive_viewport.enabled && interacting) { window.request_redraw(); }
+                if let Some(id) = loading_preset
+                    && self.graph_workspace.loading_preset == Some(id)
+                {
+                    self.graph_workspace.loading_preset = None;
+                    self.preset_action(preset_gallery::Action::Load(id));
+                    window.request_redraw();
+                }
             }
             _ => {}
         }
@@ -3203,56 +2727,66 @@ impl ApplicationHandler<startup::Event> for App {
             return;
         }
         if let Some(renderer) = &mut self.renderer {
-            if let Some(result) = renderer.poll_viewport_work() {
+            if let Some(result) = renderer.viewport.poll_viewport_work() {
                 if let Some(stats) = result { self.adaptive_viewport.observe(stats); }
                 if let Some(window) = &self.window {
-                    if renderer.poll_redraw { window.request_redraw(); }
+                    if renderer.viewport.poll_redraw { window.request_redraw(); }
                 }
-                renderer.poll_redraw = false;
+                renderer.viewport.poll_redraw = false;
             }
-            if renderer.viewport_in_flight.is_some() {
+            if renderer.viewport.viewport_in_flight.is_some() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + adaptive_viewport::POLL_INTERVAL));
                 return;
             }
-            if let Some(pending) = &self.still_timing.pending {
-                let _ = renderer.device.poll(wgpu::Maintain::Poll);
-                match pending.try_recv() {
-                    Ok(finished) => {
-                        self.still_timing.completed = self.still_timing.started.map(|started| finished - started);
-                        self.still_timing.pending = None;
-                        if let Some(window) = &self.window { window.request_redraw(); }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + adaptive_viewport::POLL_INTERVAL));
-                        return;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.still_timing.pending = None,
+            match self.gpu_progress.poll_completion(&renderer.viewport.device) {
+                Some(true) => {
+                    if let Some(window) = &self.window { window.request_redraw(); }
                 }
+                Some(false) => {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + adaptive_viewport::POLL_INTERVAL));
+                    return;
+                }
+                None => {}
             }
         }
-        if let Some(deadline) = self.idle_deadline {
-            if Instant::now() >= deadline {
-                self.idle_deadline = None;
-                self.idle_ready = true;
-                if let Some(window) = &self.window { window.request_redraw(); }
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            }
-        } else { event_loop.set_control_flow(ControlFlow::Wait); }
+        let now = Instant::now();
+        let repaint_ui = self.ui_deadline.is_some_and(|deadline| deadline <= now);
+        if repaint_ui { self.ui_deadline = None; }
+        let refine_viewport = self.gpu_progress.tick(now);
+        if (repaint_ui || refine_viewport) && let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        let next_deadline = self.gpu_progress.deadline.into_iter().chain(self.ui_deadline).min();
+        event_loop.set_control_flow(next_deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.looking {
+            if self.graph_workspace.canvas_motion(delta, self.egui_ctx.pixels_per_point()) {
+                if let Some(window) = &self.window { window.request_redraw(); }
+            } else if self.looking {
                 let dx = delta.0 as f32 * 0.003;
                 let dy = delta.1 as f32 * 0.003;
-                self.camera.look(dx, dy);
+                self.navigate_view(|view| view.look(dx, dy));
                 if let Some(window) = &self.window { window.request_redraw(); }
             }
         }
     }
 }
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next();
+    let result = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--mcp") => Some(mengervibes::math_graph::mcp::run_cli(args)),
+        Some("--render-cpu") => Some(render_cli::run(args)),
+        _ => None,
+    };
+    if let Some(result) = result {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let event_loop = EventLoop::<startup::Event>::with_user_event().build().expect("Event loop");
     let mut app = App { event_proxy: Some(event_loop.create_proxy()), ..App::default() };
     event_loop.run_app(&mut app).expect("Application");
@@ -3260,6 +2794,102 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires a Windows desktop to verify the actual viewport presentation"]
+    fn cpu_viewport_keeps_last_gpu_image_until_its_first_frame() {
+        use super::*;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        struct Probe<'a> {
+            app: App,
+            passed: &'a mut bool,
+            switched: bool,
+            held_image: bool,
+            deadline: Instant,
+        }
+
+        impl ApplicationHandler<startup::Event> for Probe<'_> {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let window = event_loop.create_window(Window::default_attributes()
+                    .with_active(false).with_inner_size(winit::dpi::PhysicalSize::new(640, 480))).unwrap();
+                let window = Arc::new(window);
+                window.request_redraw();
+                self.app.window = Some(window);
+            }
+
+            fn user_event(&mut self, event_loop: &ActiveEventLoop, event: startup::Event) {
+                self.app.user_event(event_loop, event);
+            }
+
+            fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+                self.app.window_event(event_loop, id, event);
+                let Some(renderer) = &self.app.renderer else { return };
+                if !self.switched && renderer.viewport.last_viewport_composite.is_some() {
+                    self.app.output.device = cpu_render::Device::Cpu;
+                    self.app.graph_workspace.scene = None;
+                    self.switched = true;
+                    self.app.window.as_ref().unwrap().request_redraw();
+                }
+                if renderer.viewport.show_last_viewport_composite && renderer.viewport.last_viewport_composite.is_some() {
+                    self.held_image = true;
+                }
+                if self.app.cpu_viewport.has_image() {
+                    *self.passed = self.held_image
+                        && renderer.viewport.hide_viewport
+                        && renderer.viewport.viewport_pipelines().is_none()
+                        && renderer.viewport.viewport_in_flight.is_none()
+                        && renderer.viewport.noise_plan.is_none()
+                        && !renderer.viewport.intelligent_sampling.enabled
+                        && renderer.viewport.viewport_denoise.active_snapshot().is_none();
+                    event_loop.exit();
+                }
+            }
+
+            fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+                if Instant::now() >= self.deadline || self.app.cpu_viewport.session.error.is_some() {
+                    event_loop.exit();
+                    return;
+                }
+                self.app.about_to_wait(event_loop);
+                match event_loop.control_flow() {
+                    ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(self.deadline)),
+                    ControlFlow::WaitUntil(next) if next > self.deadline => {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(self.deadline));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let event_loop = EventLoop::<startup::Event>::with_user_event().with_any_thread(true).build().unwrap();
+        let mut app = App { event_proxy: Some(event_loop.create_proxy()), ..App::default() };
+        app.mutation.formula = Some(Fractal::Mandelbox);
+        app.mutation.weight = 0.4;
+        let mut passed = false;
+        event_loop.run_app(&mut Probe {
+            app, passed: &mut passed, switched: false, held_image: false,
+            deadline: Instant::now() + Duration::from_secs(45),
+        }).unwrap();
+        assert!(passed, "Keep the last GPU image until the CPU presents a frame without a GPU render graph");
+    }
+
+    fn open_render_controls(app: &mut super::App, ctx: &egui::Context, screen: egui::Rect) -> egui::FullOutput {
+        let mut draw = |events| ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| app.ui(ctx));
+        for label in ["Viewport", "Render Settings · Default"] {
+            let heading = draw(vec![]).shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            }).max_by(|a, b| a.x.total_cmp(&b.x)).expect("Settings section in Properties");
+            let button = |pressed| egui::Event::PointerButton {
+                pos: heading, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(heading), button(true)]);
+            draw(vec![button(false)]);
+        }
+        draw(vec![])
+    }
+
     #[test]
     fn render_noise_checkbox_fits_its_clip_when_hovered() {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
@@ -3288,7 +2918,7 @@ mod tests {
         for index in 0..2 {
             let mut app = super::App::default();
             let ctx = egui::Context::default();
-            let idle = render(&ctx, &mut app, None);
+            let idle = open_render_controls(&mut app, &ctx, screen);
             let label = labels(&idle)[index];
             let (idle_square, _) = checkbox(&idle, label);
             let hovered = render(&ctx, &mut app, Some(label.center()));
@@ -3317,14 +2947,12 @@ mod tests {
     }
 
     #[test]
-    fn render_panel_labels_fit_at_minimum_width() {
+    fn render_controls_fit_in_the_explore_workspace() {
         let mut app = super::App::default();
         app.lighting.path_traced = true;
         let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
-        let frame = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
-            app.ui(ctx);
-        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1120.0, 1300.0));
+        let frame = open_render_controls(&mut app, &ctx, screen);
         for label in ["Noise Threshold", "Intelligent ray sampling", "Denoise Interval", "Moving bounces", "Max bounces"] {
             let (bounds, clip) = frame.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => Some((text.visual_bounding_rect(), shape.clip_rect)),
@@ -3441,62 +3069,12 @@ mod tests {
     }
 
     #[test]
-    fn controls_tabs_fit_at_minimum_width_and_reopen() {
-        let mut app = super::App {
-            fractal: super::Fractal::Mandelbox,
-            material: 4,
-            ..Default::default()
-        };
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 320.0));
-        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        let panel_id = egui::Id::new("controls");
-        for path_traced in [false, true] {
-            app.lighting.path_traced = path_traced;
-            let mut previous_scene = None;
-            for tab in super::ControlsTab::ALL {
-                app.controls_tab = tab;
-                ctx.data_mut(|data| {
-                    data.insert_persisted(panel_id, egui::containers::panel::PanelState {
-                        rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, screen.height())),
-                    });
-                });
-                let _ = ctx.run(input(), |ctx| {
-                    app.ui(ctx);
-                    app.update_render_frame(ctx);
-                    let width = ctx.available_rect().left();
-                    assert!((super::CONTROLS_MIN_WIDTH..=super::CONTROLS_MIN_WIDTH + 2.0).contains(&width), "{} tab width: {width}", tab.label());
-                    assert!(ctx.available_rect().width() >= 150.0);
-                });
-                let projection = super::camera_effects::viewport_projection(screen, app.frame.unwrap());
-                let scene = app.viewport_scene(winit::dpi::PhysicalSize::new(760, 320), projection);
-                if let Some(previous) = &previous_scene {
-                    let changes: Vec<_> = scene.iter().zip(previous).enumerate()
-                        .filter_map(|(index, (value, old))| (value != old).then_some((index, old, value))).collect();
-                    assert!(previous == &scene, "{} changed the viewport scene: {changes:?}", tab.label());
-                }
-                previous_scene = Some(scene);
-            }
-        }
-        app.left_open = false;
-        let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx);
-            assert_eq!(ctx.available_rect().left(), 0.0);
-        });
-        app.left_open = true;
-        let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx);
-            assert!(ctx.available_rect().left() >= super::CONTROLS_MIN_WIDTH);
-        });
-    }
-
-    #[test]
     fn startup_frames_menger_from_above_a_corner() {
         let app = super::App::default();
         assert_eq!(app.fractal, super::Fractal::Menger);
         assert_eq!(app.material, super::MATCAP_MATERIAL);
         assert_eq!(app.matcap.style_name(), "Original");
-        assert_eq!(app.fractal_title(), "MengerVibes - Menger");
+        assert_eq!(app.project_title(), "MengerVibes - Untitled *");
         let [x, y, z] = app.camera.position;
         assert!(x > 1.0 && x == y && y == z);
         assert_eq!(app.camera.view_roll(), 0.0);
@@ -3542,6 +3120,27 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_thumbnail_is_the_render_frame_with_its_own_shape() {
+        let mut window = image::RgbaImage::from_pixel(100, 200, image::Rgba([0, 0, 255, 255]));
+        for y in 20..70 {
+            for x in 10..60 {
+                window.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let frame = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(60.0, 70.0));
+        let thumb = super::preset_thumbnail(&window, Some(frame), 1.0);
+        assert_eq!(thumb.dimensions(), (140, 140));
+        assert!(thumb.pixels().all(|pixel| pixel.0 == [255, 0, 0, 255]));
+        // Points are scaled to pixels, and the thumbnail keeps a wide frame wide.
+        let wide = egui::Rect::from_min_max(egui::pos2(5.0, 10.0), egui::pos2(30.0, 20.0));
+        assert_eq!(super::preset_thumbnail(&window, Some(wide), 2.0).dimensions(), (200, 80));
+        // No frame, or one outside the capture: the whole image, in proportion.
+        assert_eq!(super::preset_thumbnail(&window, None, 1.0).dimensions(), (70, 140));
+        let outside = egui::Rect::from_min_max(egui::pos2(500.0, 500.0), egui::pos2(600.0, 600.0));
+        assert_eq!(super::preset_thumbnail(&window, Some(outside), 1.0).dimensions(), (70, 140));
+    }
+
+    #[test]
     fn reset_defaults_restores_the_startup_state_and_can_be_undone() {
         let mut app = super::App::default();
         app.fractal = super::Fractal::Mandelbox;
@@ -3552,18 +3151,18 @@ mod tests {
         app.output.viewport_denoise = Some(super::denoise::Backend::Cpu);
         app.hdri_input = "environment.hdr".into();
         app.picking_focus = true;
-        app.progress_samples = 12;
+        app.gpu_progress.samples = 12;
         app.show_frame = false;
         let edited = app.preset_values();
 
-        app.preset_action(super::preset_gallery::Action::ResetDefaults);
+        app.reset_to_defaults();
 
         let defaults = super::App::default();
         assert_eq!(app.preset_values(), defaults.preset_values());
         assert_eq!(app.output.width, defaults.output.width);
         assert_eq!(app.output.viewport_denoise, defaults.output.viewport_denoise);
         assert_eq!(app.show_frame, defaults.show_frame);
-        assert_eq!(app.progress_samples, 0);
+        assert_eq!(app.gpu_progress.samples, 0);
         assert!(app.hdri_input.is_empty());
         assert!(!app.picking_focus);
 
@@ -4006,24 +3605,24 @@ mod tests {
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview: None, cache: None,
         });
         let camera = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: super::CAMERA_UNIFORM_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let (texture, bind) = super::Renderer::create_accumulation(&device, &composite_pipeline, &camera, 8, 8);
+        let (texture, bind) = super::GpuViewport::create_accumulation(&device, &composite_pipeline, &camera, 8, 8);
         let mut values = [0.0f32; super::CAMERA_UNIFORM_FLOATS];
         values[2] = 3.2; values[3] = 1.0; values[8] = 8.0; values[10] = 8.0; values[17] = 0.002; values[18] = 1.0; values[20] = 2.0;
-        let environment = super::hdri::upload(&device, &queue, 1, 1, &[0.0; 3]);
+        let environment = super::hdri::from_rgb(1, 1, &[0.0; 3]);
         let blue_noise = super::pixel_sampling::blue_noise_view(&device, &queue);
-        let (focus_pipeline, focus_bind) = super::Renderer::create_focus_pipeline(&device, &shader, &camera, &environment, &blue_noise);
-        let depth = super::Renderer::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, values, [0.0, 0.0]);
+        let (focus_pipeline, focus_bind) = super::GpuViewport::create_focus_pipeline(&device, &queue, &shader, &camera, &environment, &blue_noise);
+        let depth = super::GpuViewport::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, values, [0.0, 0.0]);
         assert!(matches!(depth, Some(d) if d > 1.0 && d < 3.2), "unexpected focus depth: {depth:?}");
-        assert!(super::Renderer::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, values, [1.0, 1.0]).is_none());
+        assert!(super::GpuViewport::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, values, [1.0, 1.0]).is_none());
         let mut inside = values;
         inside[2] = 0.0;
-        let exit = super::Renderer::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, inside, [0.0, 0.0]);
+        let exit = super::GpuViewport::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, inside, [0.0, 0.0]);
         assert!(matches!(exit, Some(d) if d > 0.25 && d < 2.0), "unexpected interior exit depth: {exit:?}");
         let mut menger = values;
         menger[9] = super::Fractal::Menger.value();
         let parameters = super::MengerParameters { depth: 1, ..Default::default() };
         menger[64..80].copy_from_slice(&parameters.uniforms());
-        let focus = |view| super::Renderer::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, view, [0.0, 0.0]);
+        let focus = |view| super::GpuViewport::pick_focus(&device, &queue, &camera, &focus_pipeline, &focus_bind, view, [0.0, 0.0]);
         assert!(focus(menger).is_none(), "the central Menger tunnel must be open");
         menger[0..3].copy_from_slice(&[0.7, 0.7, 3.2]);
         let front = focus(menger);
@@ -4036,7 +3635,7 @@ mod tests {
         values[40..43].copy_from_slice(&[1.8, 1.5, 0.025]);
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
         queue.write_buffer(&camera, 0, &bytes);
-        let camera_bind = super::hdri::bind(&device, &pipeline.get_bind_group_layout(0), &camera, &environment, &blue_noise);
+        let camera_bind = super::hdri::bind(&device, &queue, &pipeline.get_bind_group_layout(0), &camera, &environment, &blue_noise);
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: None, size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
@@ -4074,7 +3673,7 @@ mod tests {
             } else {
                 [640, 360]
             };
-            let (preview, _) = super::Renderer::create_accumulation(&device, &composite_pipeline, &camera, sizes[0], sizes[1]);
+            let (preview, _) = super::GpuViewport::create_accumulation(&device, &composite_pipeline, &camera, sizes[0], sizes[1]);
             let view = preview.create_view(&Default::default());
             let timing = super::adaptive_viewport::GpuTiming::new(&device, &queue);
             let measure = |app: &super::App, divisor: u32, adaptive: bool| {
@@ -4108,7 +3707,7 @@ mod tests {
                 timing.resolve(&mut encoder, &device, &preview, &camera);
                 queue.submit(Some(encoder.finish()));
                 let pending = super::adaptive_viewport::InFlight::submit(&queue, Some(&timing), Some(super::adaptive_viewport::PreviewWork {
-                    size: [width, height], divisor, samples: 1,
+                    size: [width, height], divisor: divisor as f32, samples: 1,
                 }));
                 let _ = device.poll(wgpu::Maintain::Wait);
                 let stats = pending.poll(Some(&timing)).flatten().expect("completed benchmark pass");

@@ -1,6 +1,6 @@
 [package]
 name = "mengervibes"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -14,6 +14,13 @@ egui-winit = "0.31"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["hdr", "png"] }
 half = "2.7"
+smallvec = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+tempfile = "3"
+thiserror = "2"
+naga = { version = "24", features = ["wgsl-in"] }
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
@@ -21,6 +28,3 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Syste
 
 [build-dependencies]
 embed-resource = "3.0"
-
-[dev-dependencies]
-naga = { version = "24", features = ["wgsl-in"] }

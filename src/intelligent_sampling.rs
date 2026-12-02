@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use wgpu::*;
 use std::sync::mpsc;
 
@@ -38,7 +40,7 @@ struct Textures {
 
 impl IntelligentSampling {
     pub fn request(&mut self, device: &Device, camera: &BindGroupLayout, uniforms: &Buffer, accumulation: &Texture,
-                   denoise: bool, wake: impl FnOnce() + Send + 'static) -> bool {
+                   denoise: bool, source: std::sync::Arc<str>, wake: impl FnOnce() + Send + 'static) -> bool {
         let size = [accumulation.width(), accumulation.height()];
         let resources = self.resources.get_or_insert_with(|| Resources::new(device, uniforms, accumulation));
         if resources.view_changed || resources.textures.size != size {
@@ -54,7 +56,7 @@ impl IntelligentSampling {
                 let allocation = resources.allocation_layout.clone();
                 std::thread::spawn(move || {
                     let pipelines = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        [false, true].map(|seed| Resources::create_pipeline(&device, &camera, &allocation, seed, denoise))
+                        [false, true].map(|seed| Resources::create_pipeline(&device, &camera, &allocation, seed, denoise, &source))
                     })).ok();
                     let _ = send.send(pipelines);
                     wake();
@@ -96,7 +98,7 @@ pub(super) fn compare_viewport_sampling(renderer: &mut super::Renderer, ctx: &eg
 
     wait_for_pipelines(renderer, false)?;
     let mut measure = |app: &App, size: [u32; 2], guided: bool, samples: u32| -> Result<_, String> {
-        renderer.intelligent_sampling.enabled = guided;
+        renderer.viewport.intelligent_sampling.enabled = guided;
         let mut image = None;
         let start = Instant::now();
         for sample in 0..samples {
@@ -160,10 +162,10 @@ pub(super) fn compare_viewport_sampling(renderer: &mut super::Renderer, ctx: &eg
     }
     let odd_size = extent.map(|n| (n / 2).saturating_sub(1).max(1));
     let _ = measure(mutation, odd_size, true, 2)?;
-    let (favored, allocation_ms) = renderer.intelligent_sampling.validate_budget(&renderer.device, &renderer.queue, odd_size)?;
+    let (favored, allocation_ms) = renderer.viewport.intelligent_sampling.validate_budget(&renderer.viewport.device, &renderer.viewport.queue, odd_size)?;
     if favored == 0 { return Err("No rays were redistributed in the odd-sized mutation preview".into()); }
     println!("{} × {}: {favored} pixels receive extra rays per guided pass; allocation GPU time {allocation_ms:?} ms", odd_size[0], odd_size[1]);
-    renderer.intelligent_sampling.enabled = false;
+    renderer.viewport.intelligent_sampling.enabled = false;
     mutation.pixel_sampling = PixelSampling::R2;
     Ok(())
 }
@@ -171,9 +173,9 @@ pub(super) fn compare_viewport_sampling(renderer: &mut super::Renderer, ctx: &eg
 #[cfg(all(test, windows))]
 pub(super) fn wait_for_pipelines(renderer: &mut super::Renderer, denoise: bool) -> Result<(), String> {
     let (done, ready) = mpsc::channel();
-    if !renderer.prepare_intelligent_sampling(denoise, move || { let _ = done.send(()); }) {
+    if !renderer.viewport.prepare_intelligent_sampling(denoise, move || { let _ = done.send(()); }) {
         ready.recv_timeout(std::time::Duration::from_secs(20)).map_err(|e| e.to_string())?;
-        if !renderer.prepare_intelligent_sampling(denoise, || {}) {
+        if !renderer.viewport.prepare_intelligent_sampling(denoise, || {}) {
             return Err("Guided sampling pipelines did not compile".into());
         }
     }
@@ -206,14 +208,14 @@ impl Resources {
     }
 
     fn create_pipeline(device: &Device, camera: &BindGroupLayout, allocation: &BindGroupLayout,
-                       seed: bool, denoise: bool) -> RenderPipeline {
+                       seed: bool, denoise: bool, source: &str) -> RenderPipeline {
         let mut groups = vec![camera];
         if !seed { groups.push(allocation); }
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Guided viewport layout"), bind_group_layouts: &groups, push_constant_ranges: &[],
         });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Guided viewport shader"), source: ShaderSource::Wgsl(super::FRACTAL_SHADER.into()),
+            label: Some("Guided viewport shader"), source: ShaderSource::Wgsl(source.into()),
         });
         let entry = match (seed, denoise) {
             (true, false) => "fs_guided_seed",

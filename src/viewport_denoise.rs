@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::{sync::{Arc, mpsc, atomic::{AtomicBool, Ordering}}, time::Instant};
 
 use crate::denoise::{self, Backend};
@@ -96,12 +98,12 @@ impl ViewportDenoise {
         self.mode = mode;
     }
 
-    pub fn prepare(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: wgpu::Extent3d) -> bool {
+    pub fn prepare(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: wgpu::Extent3d, source: &str) -> bool {
         if self.mode.is_none() { return false; }
         if !self.guides.as_ref().is_some_and(|guides| guides[0].size() == size) {
             self.guides = Some(denoise::guide_textures(device, size));
         }
-        self.pipeline.get_or_insert_with(|| crate::export::sample_pipeline(device, layout, "fs_progress_denoise", true));
+        self.pipeline.get_or_insert_with(|| crate::gpu_render::still::sample_pipeline_with_source(device, layout, "fs_progress_denoise", true, source));
         true
     }
 
@@ -187,7 +189,7 @@ impl ViewportDenoise {
                         dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
                     });
-                    self.display = Some(crate::Renderer::bind_composite(device, composite, camera, &texture));
+                    self.display = Some(crate::GpuViewport::bind_composite(device, composite, camera, &texture));
                     texture
                 });
                 queue.write_texture(texture.as_image_copy(), &frame.pixels, wgpu::TexelCopyBufferLayout {
