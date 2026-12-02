@@ -4,7 +4,7 @@
 - Presets dentro del proyecto, cada uno con su miniatura recortada al encuadre. Cada preset se exporta a un fichero `.mvpreset` y se importa en otro proyecto, y los presets antiguos (carpeta `presets/` o ficheros de texto) se importan una vez. Se retira el botón Reset to Defaults.
 - Renderizado por CPU: el visor puede usar la CPU, con las fórmulas fractales compiladas a un camino nativo y una resolución que se ajusta sola al tiempo de cada fotograma. Al moverte no se calculan sombras proyectadas ni oclusión ambiental, y al parar la imagen se refina por bloques.
 - Navegación con la GPU sin ruido: al girar, el sombreado es el mismo que en la CPU, sin granulado de una sola muestra.
-- CPU y GPU comparten el material Principled (especular GGX, capa transparente, metal y emisión) y el cono del sol, con muestreo múltiple por importancia en Path Traced. Desaparecen las luciérnagas de la capa transparente en la GPU.
+- CPU y GPU comparten el material Principled (especular GGX, capa transparente, metal y emisión) y el cono del sol, con muestreo múltiple por importancia en Path Traced. Desaparecen los fireflies de la capa transparente en la GPU.
 - Oclusión ambiental más estable: la intensidad se ve igual al moverte que al refinar, el radio escala con la distancia a la superficie y las superficies cóncavas suaves oscurecen como deben.
 - La luz ambiental de un HDRI sale de un mapa de irradiancia pequeño, más limpio. Más margen en los controles: apertura hasta f/512, y rangos ampliados de la intensidad de la oclusión y del sol.
 - El refinado en reposo envía hasta dos bloques por fotograma de la interfaz, y la GPU termina cada muestra antes.
