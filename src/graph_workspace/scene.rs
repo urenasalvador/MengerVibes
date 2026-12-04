@@ -99,6 +99,9 @@ struct Environment {
     display_color: bool,
     #[serde(default)]
     background_socket: bool,
+    /// Saturation of the light this environment casts (Environment Lighting only); 1 keeps it.
+    #[serde(default = "crate::full_saturation")]
+    saturation: f32,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -220,11 +223,10 @@ impl Render {
         app.output.samples = self
             .output
             .samples
-            .clamp(1, crate::noise_sampling::MAX_SAMPLES);
+            .clamp(1, crate::MAX_SAMPLES);
         app.output.device = self.output.device;
         app.output.cpu_threads = self.output.cpu_threads;
         app.output.denoise = self.output.denoise;
-        app.output.render_noise = self.output.render_noise;
         app.output.time_limit = self.output.time_limit;
         app.pixel_sampling = self.sampling;
         app.lighting.path_traced = self.path_traced;
@@ -374,6 +376,7 @@ impl SceneGraph {
             texture: None,
             display_color: false,
             background_socket: false,
+            saturation: lighting.environment_saturation,
         };
         let mut background = if lighting.show_environment {
             world.clone()
@@ -388,9 +391,11 @@ impl SceneGraph {
                 texture: None,
                 display_color: false,
                 background_socket: false,
+                saturation: 1.0,
             }
         };
         background.background_socket = true;
+        background.saturation = 1.0;
         let defaults = BTreeMap::from([
             (Slot::Field, Value::Field(field)),
             (
@@ -456,6 +461,7 @@ impl SceneGraph {
                     texture: None,
                     display_color: true,
                     background_socket: true,
+                    saturation: 1.0,
                 }),
             );
         }
@@ -689,6 +695,10 @@ impl SceneGraph {
         app.lighting.environment = environment;
         app.lighting.environment_rotation = rotation;
         app.lighting.environment_strength = strength;
+        app.lighting.environment_saturation = match self.value(Slot::Environment) {
+            Some(Value::Environment(settings)) => settings.saturation.clamp(0.0, 1.0),
+            _ => 1.0,
+        };
         app.lighting.show_environment = false;
         frame.light_hdr = light_hdr;
         let (color, studio, rotation, strength, background_hdr) =
@@ -1614,6 +1624,10 @@ impl GraphWorkspace {
                     false,
                     true,
                 );
+                if !env.background_socket {
+                    crate::precision_slider(ui, &mut env.saturation, 0.0..=1.0, "Saturation", false, false)
+                        .on_hover_text("Colour of the light the environment casts: 0 grey, 1 its own colours. The visible background keeps its colours.");
+                }
             }
             Value::Texture(texture) => {
                 let id = ui.id().with("texture_path");
@@ -2352,7 +2366,6 @@ mod tests {
                 for (size, variant) in [[320_u32, 128], [640, 256]].into_iter().flat_map(|size| [(size, 0_usize), (size, 1), (size, 2), (size, 3)]) {
                     let mut request = app.still_request(size, 1);
                     request.denoise = None;
-                    request.noise = crate::noise_sampling::Settings::new(0.01);
                     request.uniforms[9] = crate::graph_render::GRAPH_ID;
                     request.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
                     request.uniforms[PATH_UNIFORM_OFFSET] = if path { 1.0 } else { 0.0 };
@@ -2564,7 +2577,6 @@ mod tests {
                 for size in [[700_u32, 400], [1400, 800]] {
                     let mut request = app.still_request(size, 1);
                     request.denoise = None;
-                    request.noise = crate::noise_sampling::Settings::new(0.01);
                     request.uniforms[9] = crate::graph_render::GRAPH_ID;
                     request.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
                     request.uniforms[PATH_UNIFORM_OFFSET] = if path { 1.0 } else { 0.0 };
@@ -2642,7 +2654,6 @@ mod tests {
                 app.lighting.environment = style;
                 let mut request = app.still_request(size, 1);
                 request.denoise = None;
-                request.noise = crate::noise_sampling::Settings::new(0.01);
                 request.uniforms[9] = crate::graph_render::GRAPH_ID;
                 request.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
                 request.uniforms[PATH_UNIFORM_OFFSET] = 1.0;
@@ -2714,7 +2725,6 @@ mod tests {
                     let render = |flag: bool| {
                         let mut request = app.still_request(size, 1);
                         request.denoise = None;
-                        request.noise = crate::noise_sampling::Settings::new(0.01);
                         request.uniforms[9] = crate::graph_render::GRAPH_ID;
                         request.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
                         request.uniforms[PATH_UNIFORM_OFFSET] = if path { 1.0 } else { 0.0 };

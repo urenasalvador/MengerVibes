@@ -15,7 +15,8 @@ pub(super) struct CpuViewport {
 }
 
 impl CpuViewport {
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    /// `budget_ms` is the shared Pass budget: the time a moving frame should take.
+    pub fn poll(&mut self, ctx: &egui::Context, budget_ms: u32) {
         let Some(frame) = self.session.poll() else {
             return;
         };
@@ -54,8 +55,10 @@ impl CpuViewport {
                 .last_navigation_render
                 .map_or(latency_ms, |render| render.as_secs_f32() * 1000.0);
             let edge = self.navigation_edge.unwrap_or(96);
-            if !self.coasting && !(24.0..=34.0).contains(&ms) {
-                let scale = (29.0 / ms.max(1.0)).sqrt().clamp(0.75, 1.25);
+            // Within about 17 % of the budget the size stays, so it does not hunt every frame.
+            let budget = budget_ms.max(1) as f32;
+            if !self.coasting && !(budget * 0.83..=budget * 1.17).contains(&ms) {
+                let scale = (budget / ms.max(1.0)).sqrt().clamp(0.75, 1.25);
                 self.navigation_edge = Some(((edge as f32 * scale).round() as u32).clamp(48, 512));
             }
         }

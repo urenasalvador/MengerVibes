@@ -87,7 +87,7 @@ impl Gallery {
             ui.label("Card width");
             ui.spacing_mut().slider_width = 76.0;
             let width = crate::numeric_wheel::slider(
-                ui, &mut card_width, MIN_CARD_WIDTH.min(max_width)..=max_width, 1.0,
+                ui, &mut card_width, MIN_CARD_WIDTH.min(max_width)..=max_width, 1.0, "",
                 |slider| slider.step_by(1.0).suffix(" px"),
             );
             if width.changed() {

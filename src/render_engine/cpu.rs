@@ -15,8 +15,8 @@ use crate::math_graph::{
 };
 
 use super::{
-    Environment, Request, StillRenderer, ViewportEvent, ViewportFrame, ViewportMode,
-    ViewportProgress, ViewportRenderer, ViewportRequest, camera::*, color, environment::random, sampling,
+    Continuation, Environment, Request, StillRenderer, ViewportEvent, ViewportFrame, ViewportMode,
+    ViewportProgress, ViewportRenderer, ViewportRequest, camera::*, color, environment::{random, studio_radiance}, sampling,
 };
 use super::principled::{Material, path_direction, sun_widening};
 
@@ -78,10 +78,32 @@ impl ViewportRenderer for CpuDirect {
             self.navigation_edge,
             self.reuse_navigation_frame,
             cancel,
+            None,
+            emit,
+        )
+    }
+
+    fn render_viewport_continuing(
+        &self,
+        view: &ViewportRequest,
+        cancel: &AtomicBool,
+        continuation: &Continuation,
+        emit: &mut dyn FnMut(ViewportEvent),
+    ) -> Result<(), String> {
+        render_viewport(
+            view,
+            self.threads,
+            self.navigation_edge,
+            self.reuse_navigation_frame,
+            cancel,
+            Some(continuation),
             emit,
         )
     }
 }
+
+/// The accumulated tiles of a finished viewport refinement, kept in its `Continuation`.
+struct Accumulated(Vec<Bucket>);
 
 impl StillRenderer for CpuDirect {
     fn render(
@@ -92,19 +114,14 @@ impl StillRenderer for CpuDirect {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(f32),
     ) -> Result<image::RgbaImage, String> {
-        let uniforms = &request.uniforms;
-        let linked_background = uniforms[SCENE_BACKGROUND_UNIFORM + 3] > 0.5;
-        if (linked_background && unsupported_studio(uniforms[SCENE_BACKGROUND_UNIFORM]))
-            || unsupported_studio(uniforms[PATH_UNIFORM_OFFSET + 1])
-        {
-            return Err("Studio lighting requires GPU. Choose FP32 and GPU or Auto.".into());
-        }
         render(project, tree, request, self.threads, cancel, progress)
     }
 }
 
-fn unsupported_studio(style: f32) -> bool {
-    style != 0.0 && style != HDRI_ENVIRONMENT as f32
+/// The procedural lighting environments (Studio, Pearl, Copper, Nebula, Gold, Steel, Clay, Jade
+/// and Aurora) are styles 1 to 9; 0 is a uniform colour and `HDRI_ENVIRONMENT` an image.
+fn studio_style(style: f32) -> Option<u32> {
+    (1.0..=9.0).contains(&style).then(|| style as u32)
 }
 
 pub fn render(
@@ -123,6 +140,8 @@ pub fn render(
         cancel,
         None,
         ViewportMode::Refine,
+        None,
+        None,
         |event| {
             if let ViewportEvent::Progress(progress) = event {
                 update(progress.fraction);
@@ -200,6 +219,7 @@ fn render_viewport(
     navigation_edge: Option<u32>,
     reuse_navigation_frame: bool,
     cancel: &AtomicBool,
+    continuation: Option<&Continuation>,
     emit: &mut dyn FnMut(ViewportEvent),
 ) -> Result<(), String> {
     let mut request = view.image.clone();
@@ -237,6 +257,12 @@ fn render_viewport(
     request.samples = 1;
     request.uniforms[23] = 0.0;
     request.uniforms[PREVIEW_WIDTH_UNIFORM] = request.width as f32;
+    // A raised sample target continues a finished refinement from its accumulated tiles.
+    let resume = continuation
+        .filter(|_| !moving)
+        .and_then(Continuation::take)
+        .and_then(|(completed, saved)| saved.downcast::<Accumulated>().ok().map(|saved| (saved.0, completed)));
+    let reuse_navigation_frame = reuse_navigation_frame || resume.is_some();
     if moving || !reuse_navigation_frame {
         let preview = paint(
             &field,
@@ -245,6 +271,8 @@ fn render_viewport(
             cancel,
             projection,
             ViewportMode::Navigation,
+            None,
+            None,
             &mut *emit,
         )?;
         emit(frame(0, preview.image));
@@ -262,6 +290,8 @@ fn render_viewport(
                 cancel,
                 projection,
                 ViewportMode::Navigation,
+                None,
+                None,
                 |_| {},
             )?;
             emit(frame(0, image.image));
@@ -269,9 +299,11 @@ fn render_viewport(
         (request.width, request.height, request.samples) = (width, height, samples);
         request.uniforms[23] = refined;
         request.uniforms[PREVIEW_WIDTH_UNIFORM] = preview_scale;
+        let start = resume.as_ref().map_or(0, |(_, completed)| *completed);
+        let target = continuation.map_or(samples, Continuation::target);
         emit(ViewportEvent::Progress(ViewportProgress {
             mode: ViewportMode::Refine,
-            fraction: 0.0,
+            fraction: start as f32 / target.max(1) as f32,
         }));
         let final_frame = paint(
             &field,
@@ -280,6 +312,8 @@ fn render_viewport(
             cancel,
             projection,
             ViewportMode::Refine,
+            continuation,
+            resume,
             &mut *emit,
         )?;
         emit(ViewportEvent::Frame(final_frame));
@@ -779,6 +813,8 @@ fn paint(
     cancel: &AtomicBool,
     projection: Option<[f32; 4]>,
     mode: ViewportMode,
+    continuation: Option<&Continuation>,
+    resume: Option<(Vec<Bucket>, u32)>,
     mut emit: impl FnMut(ViewportEvent),
 ) -> Result<ViewportFrame, String> {
     let progress_event = |fraction| ViewportEvent::Progress(ViewportProgress { mode, fraction });
@@ -801,7 +837,8 @@ fn paint(
         settings.pixel_footprint = [gap(ray_a, ray_b), gap(origin_a, origin_b)];
     }
     let sampling = sampling::PixelSampling::from_uniform(request.uniforms[PIXEL_SAMPLING_UNIFORM]);
-    let samples = request.samples.max(1);
+    // The viewport session can change the target while this runs.
+    let target = || continuation.map_or(request.samples, Continuation::target).max(1);
     let start = Instant::now();
     let maximum = available_threads();
     // Moving frames leave two threads to the UI, which would otherwise be starved by the workers.
@@ -809,15 +846,18 @@ fn paint(
     let wanted = threads
         .unwrap_or_else(|| maximum.saturating_sub(reserved).max(1))
         .clamp(1, maximum);
-    let mut buckets = Bucket::grid(width, height, wanted);
+    let (mut buckets, mut completed) = resume
+        .filter(|(buckets, _)| buckets.iter().map(|bucket| bucket.pixels.len()).sum::<usize>() == pixels)
+        .unwrap_or_else(|| (Bucket::grid(width, height, wanted), 0));
     let workers = wanted.min(buckets.len());
-    let mut completed = 0;
     let trace_fraction = if projection.is_some() && mode == ViewportMode::Refine {
         0.9
     } else {
         1.0
     };
-    for sample in 0..samples {
+    loop {
+        let samples = target();
+        let sample = completed;
         if cancel.load(Ordering::Relaxed) {
             return Err("Render cancelled".into());
         }
@@ -928,7 +968,9 @@ fn paint(
             return Err("Render cancelled".into());
         }
         completed += 1;
-        let finished = completed == samples
+        // A target lowered below the samples done finishes now.
+        let samples = target();
+        let finished = completed >= samples
             || (!request.time_limit.is_zero() && start.elapsed() >= request.time_limit);
         if projection.is_some() || finished {
             let image = encode_image(
@@ -953,6 +995,9 @@ fn paint(
             };
             emit(progress_event(completed as f32 / samples as f32));
             if finished {
+                if let Some(continuation) = continuation {
+                    continuation.save(completed, Box::new(Accumulated(buckets)));
+                }
                 return Ok(frame);
             }
             emit(ViewportEvent::Frame(frame));
@@ -960,7 +1005,6 @@ fn paint(
             emit(progress_event(completed as f32 / samples as f32));
         }
     }
-    unreachable!("The final sample returns the completed image")
 }
 
 fn encode_image(
@@ -1211,7 +1255,7 @@ impl<'a> Scene<'a> {
         let view = direction.map(|value| -value);
         let material = Material::new(self.uniforms, self.base_color(normal));
         let ambient = self.ambient_light(normal);
-        let visibility = self.ambient_visibility(field, origin, point, normal, depth)?;
+        let visibility = self.ambient_visibility(field, origin, point, normal, depth, pixel, sample)?;
         let mut seed = pixel[0].wrapping_mul(1973).wrapping_add(pixel[1].wrapping_mul(9277))
             .wrapping_add(sample.wrapping_mul(26699));
         // The sun is sampled twice, from the light and from the material, and the two are
@@ -1235,10 +1279,11 @@ impl<'a> Scene<'a> {
         Ok(self.fogged(color, depth as f32))
     }
 
-    /// Ambient occlusion by probing the field at fixed heights along the normal. It is smooth,
-    /// noise free and the same in navigation, stopped and exported frames, so the strength the
-    /// user sets looks the same while moving and after the image refines. A point on a flat
-    /// surface reads as unoccluded.
+    /// Ray-traced ambient occlusion, as `ray_traced_occlusion` in `fractal.wgsl`: four
+    /// cosine-weighted rays per sample, one in each quadrant of the pixel's AO sample, and
+    /// `1 - strength x mean occlusion` clamped to [0, 1]. Averaged over the samples it converges
+    /// without the bands that probes of an inexact fractal distance draw.
+    #[allow(clippy::too_many_arguments)]
     fn ambient_visibility(
         &self,
         field: &mut DistanceSampler<'_>,
@@ -1246,6 +1291,8 @@ impl<'a> Scene<'a> {
         point: [f64; 3],
         normal: [f64; 3],
         depth: f64,
+        pixel: [u32; 2],
+        sample: u32,
     ) -> Result<f32, String> {
         let strength = self.uniforms[14];
         // The slider is the radius at 3.2 units from the camera; it scales with the distance.
@@ -1262,26 +1309,57 @@ impl<'a> Scene<'a> {
         } else {
             1.0
         };
-        let (mut blocked, mut total) = (0.0, 0.0);
-        for (index, fraction) in [0.12, 0.3, 0.55, 1.0].into_iter().enumerate() {
-            let height = radius * fraction;
-            let weight = 1.0 / (1.0 + index as f64);
-            let distance = side * self.sample_distance(field, along(point, normal, height))?;
-            blocked += weight * ((height - distance) / height).clamp(0.0, 1.0);
-            total += weight;
+        let quality = f64::from(self.uniforms[18]).clamp(0.5, 8.0);
+        let hit_tolerance = (0.00008_f64).max(depth * 0.00008) * distance_factor(depth) / quality;
+        let bias = (2.0 * hit_tolerance).min(radius * 0.125);
+        let origin = along(point, normal, bias);
+        let base = ao_sample(pixel, sample);
+        let reference = if normal[2].abs() > 0.95 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let tangent = normalize([
+            reference[1] * normal[2] - reference[2] * normal[1],
+            reference[2] * normal[0] - reference[0] * normal[2],
+            reference[0] * normal[1] - reference[1] * normal[0],
+        ]);
+        let bitangent = [
+            normal[1] * tangent[2] - normal[2] * tangent[1],
+            normal[2] * tangent[0] - normal[0] * tangent[2],
+            normal[0] * tangent[1] - normal[1] * tangent[0],
+        ];
+        let mut occlusion = 0.0;
+        for k in 0..4u32 {
+            let u = (base[0] + f64::from(k & 1)) * 0.5;
+            let v = (base[1] + f64::from(k >> 1)) * 0.5;
+            let angle = v * std::f64::consts::TAU;
+            let radial = u.sqrt();
+            let height = (1.0 - u).max(0.0).sqrt();
+            let ray: [f64; 3] = std::array::from_fn(|i| {
+                radial * (tangent[i] * angle.cos() + bitangent[i] * angle.sin()) + normal[i] * height
+            });
+            // Occlusion along one ray: a blocker near the surface counts fully and fades out
+            // towards the radius; a ray that runs out of steps is crawling along nearby geometry
+            // (an inner corner) and counts as blocked where it stopped.
+            let mut distance = bias;
+            let mut hit_distance = radius;
+            let mut reached = false;
+            for _ in 0..64 {
+                if distance >= radius {
+                    reached = true;
+                    break;
+                }
+                let step = side * self.sample_distance(field, along(origin, ray, distance))?;
+                if step <= bias * 0.25 {
+                    hit_distance = distance;
+                    reached = true;
+                    break;
+                }
+                distance += step * 0.8;
+            }
+            if !reached {
+                hit_distance = distance.min(radius);
+            }
+            occlusion += 0.25 * (1.0 - smoothstep(0.5 * radius, radius, hit_distance));
         }
-        // Two probes tilted 60 degrees from the normal (opposite tangents) see the curved
-        // concave surfaces that the probes along the normal read as free: the field there is
-        // `height * 0.5` on a flat surface and less on a concave curve. Only the larger of the
-        // two readings counts, so every other surface keeps its occlusion. Same as the shader.
-        let height = radius * 0.7;
-        let mut tilted = 0.0;
-        for azimuth in [0.0, 0.5] {
-            let direction = path_direction(normal, 0.5, azimuth);
-            let distance = side * self.sample_distance(field, along(point, direction, height))?;
-            tilted += 0.5 * ((0.5 * height - distance) / (0.5 * height)).clamp(0.0, 1.0);
-        }
-        Ok((1.0 - strength * ((blocked / total).max(tilted)) as f32).max(0.05))
+        Ok((1.0 - strength * occlusion as f32).clamp(0.0, 1.0))
     }
 
     fn surface_normal(
@@ -1507,10 +1585,11 @@ impl<'a> Scene<'a> {
                         self.path_intersection(field, along(along(point, normal, bias), light, bias), light, side, quality)?,
                         PathIntersection::Escaped
                     ) {
-                        let sky = environment.sample(light, rotation, false);
+                        let sample = environment.sample(light, rotation, false);
+                        let sky = self.lighting_saturation(std::array::from_fn(|i| sample[i] * self.ambient[i]));
                         let weight = cosine * mis_weight(pdf, bsdf.pdf) / pdf;
                         for i in 0..3 {
-                            radiance[i] += throughput[i] * bsdf.value[i] * sky[i] * self.ambient[i] * weight;
+                            radiance[i] += throughput[i] * bsdf.value[i] * sky[i] * weight;
                         }
                     }
                 }
@@ -1537,13 +1616,17 @@ impl<'a> Scene<'a> {
             match self.path_intersection(field, origin, direction, side, quality)? {
                 PathIntersection::Hit(next) => depth = next,
                 PathIntersection::Escaped => {
-                    let sky = environment.map_or([1.0; 3], |env| env.sample(direction, rotation, false));
+                    let sample = match studio_style(self.uniforms[world + 1]) {
+                        Some(style) => studio_radiance(style, direction, rotation),
+                        None => environment.map_or([1.0; 3], |env| env.sample(direction, rotation, false)),
+                    };
+                    let sky = self.lighting_saturation(std::array::from_fn(|i| sample[i] * self.ambient[i]));
                     let weight = importance.map_or(1.0, |(_, importance)| {
                         mis_weight(bsdf.pdf, importance.pdf(direction, rotation))
                     });
                     let sun = self.sun_hit_radiance(direction, bsdf.pdf);
                     for i in 0..3 {
-                        radiance[i] += throughput[i] * (sky[i] * self.ambient[i] * weight + sun[i]);
+                        radiance[i] += throughput[i] * (sky[i] * weight + sun[i]);
                     }
                     break;
                 }
@@ -1584,6 +1667,22 @@ impl<'a> Scene<'a> {
         let offset = SCENE_BACKGROUND_UNIFORM;
         let world = PATH_UNIFORM_OFFSET;
         let hdr = HDRI_ENVIRONMENT as f32;
+        // Procedural environments, as `camera_background` in `path_tracer.wgsl`: a linked
+        // background uses its own style, otherwise a path-traced scene shows the lighting one.
+        if u[offset + 3] > 0.5 {
+            if u[offset + 3] <= 1.5
+                && let Some(style) = studio_style(u[offset])
+            {
+                let sample = studio_radiance(style, direction, u[offset + 1]);
+                return std::array::from_fn(|i| sample[i] * self.background[i]);
+            }
+        } else if u[world] > 0.5
+            && u[world + 4] > 0.5
+            && let Some(style) = studio_style(u[world + 1])
+        {
+            let sample = studio_radiance(style, direction, u[world + 2]);
+            return std::array::from_fn(|i| sample[i] * self.ambient[i] * self.exposure_scale);
+        }
         let (tint, rotation, background) = if u[offset + 3] > 0.5 && u[offset] == hdr {
             (self.background, u[offset + 1], true)
         } else if u[offset + 3] <= 0.5 && u[world + 1] == hdr && u[world + 4] > 0.5 {
@@ -1601,8 +1700,57 @@ impl<'a> Scene<'a> {
         })
     }
 
+    /// Moving frames of a path-traced scene (`navigating` in `fractal.wgsl`) take the ambient
+    /// light of a procedural environment from the direction of the normal and four directions
+    /// tilted 30 degrees from it, so they show the same colours as the paths of a stopped frame.
+    fn studio_ambient(&self, style: u32, normal: [f64; 3]) -> [f32; 3] {
+        let rotation = self.uniforms[PATH_UNIFORM_OFFSET + 2];
+        let reference = if normal[2].abs() > 0.95 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let tangent = normalize([
+            reference[1] * normal[2] - reference[2] * normal[1],
+            reference[2] * normal[0] - reference[0] * normal[2],
+            reference[0] * normal[1] - reference[1] * normal[0],
+        ]);
+        let bitangent = [
+            normal[1] * tangent[2] - normal[2] * tangent[1],
+            normal[2] * tangent[0] - normal[0] * tangent[2],
+            normal[0] * tangent[1] - normal[1] * tangent[0],
+        ];
+        let mut sky = studio_radiance(style, normal, rotation).map(|value| 0.4 * value);
+        for tap in 0..4 {
+            let angle = std::f64::consts::FRAC_PI_2 * f64::from(tap) + std::f64::consts::FRAC_PI_4;
+            let ray = std::array::from_fn(|i| {
+                0.5 * (tangent[i] * angle.cos() + bitangent[i] * angle.sin()) + 0.866_025_4 * normal[i]
+            });
+            let radiance = studio_radiance(style, ray, rotation);
+            for i in 0..3 {
+                sky[i] += 0.15 * radiance[i];
+            }
+        }
+        std::array::from_fn(|i| sky[i] * self.ambient[i])
+    }
+
+    /// The Saturation of Environment Lighting, as `lighting_saturation` in `path_tracer.wgsl`:
+    /// the uniform holds 1 - saturation and the colour is mixed towards its luminance.
+    fn lighting_saturation(&self, color: [f32; 3]) -> [f32; 3] {
+        let amount = self.uniforms[PATH_UNIFORM_OFFSET + 5].clamp(0.0, 1.0);
+        let luma = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+        color.map(|channel| channel + (luma - channel) * amount)
+    }
+
     fn ambient_light(&self, normal: [f64; 3]) -> [f32; 3] {
+        let light = self.unsaturated_ambient_light(normal);
+        self.lighting_saturation(light)
+    }
+
+    fn unsaturated_ambient_light(&self, normal: [f64; 3]) -> [f32; 3] {
         let world = PATH_UNIFORM_OFFSET;
+        if self.uniforms[world] > 0.5
+            && self.uniforms[23] <= 0.5
+            && let Some(style) = studio_style(self.uniforms[world + 1])
+        {
+            return self.studio_ambient(style, normal);
+        }
         let Some(environment) = self
             .environment
             .filter(|_| self.uniforms[world + 1] == HDRI_ENVIRONMENT as f32)
@@ -1621,6 +1769,32 @@ impl<'a> Scene<'a> {
         });
         [r, g, b, 1.0]
     }
+}
+
+/// The AO sample of a pixel, as `pixel_sample(pixel, index, 0)` in `fractal.wgsl`: a per-pixel
+/// scramble plus the R2 sequence.
+fn ao_sample(pixel: [u32; 2], index: u32) -> [f64; 2] {
+    let seed = pixel[0].wrapping_mul(1973).wrapping_add(pixel[1].wrapping_mul(9277));
+    let scramble = [pixel_random(seed), pixel_random(seed.wrapping_add(26699))];
+    let index = index as f32;
+    [
+        (scramble[0] + index * 0.754_877_7).fract() as f64,
+        (scramble[1] + index * 0.569_840_3).fract() as f64,
+    ]
+}
+
+/// `pixel_hash` and `pixel_random` of `fractal.wgsl`.
+fn pixel_random(seed: u32) -> f32 {
+    let mut bits = seed;
+    bits = (bits ^ (bits >> 16)).wrapping_mul(0x7feb_352d);
+    bits = (bits ^ (bits >> 15)).wrapping_mul(0x846c_a68b);
+    bits ^= bits >> 16;
+    (bits >> 8) as f32 / 16_777_216.0
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn distance_factor(travel: f64) -> f64 {

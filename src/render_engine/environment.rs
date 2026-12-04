@@ -86,6 +86,39 @@ impl Environment {
     }
 }
 
+/// Radiance, before the tint, of the procedural lighting environments 1 to 9 (Studio, Pearl,
+/// Copper, Nebula, Gold, Steel, Clay, Jade, Aurora): a dim fill plus three soft lobes (key,
+/// fill, rim). It mirrors `environment_radiance` in `path_tracer.wgsl`, so CPU and GPU light a
+/// path-traced scene the same way; the tint and strength are applied by the caller.
+pub fn studio_radiance(style: u32, direction: [f64; 3], rotation: f32) -> [f32; 3] {
+    let (sin, cos) = rotation.sin_cos();
+    let [x, y, z] = direction.map(|value| value as f32);
+    let ray = [x * cos - z * sin, y, z * cos + x * sin];
+    let mut key: [f32; 3] = [1.0, 0.94, 0.83];
+    let mut fill: [f32; 3] = [0.47, 0.64, 1.0];
+    let mut rim: [f32; 3] = [0.65, 0.82, 1.0];
+    match style {
+        2 => { key = [1.0, 0.98, 0.95]; fill = [0.77, 0.87, 1.0]; }
+        3 => { key = [1.0, 0.5, 0.27]; fill = [0.68, 0.25, 0.13]; rim = [1.0, 0.81, 0.58]; }
+        4 => { key = [0.69, 0.31, 1.0]; fill = [0.13, 0.65, 1.0]; rim = [1.0, 0.31, 0.69]; }
+        5 => { key = [1.0, 0.74, 0.27]; fill = [0.75, 0.46, 0.12]; rim = [1.0, 0.94, 0.7]; }
+        6 => { key = [0.82, 0.89, 1.0]; fill = [0.22, 0.37, 0.65]; }
+        7 => { key = [1.0, 0.74, 0.62]; fill = [0.67, 0.42, 0.29]; rim = key; }
+        8 => { key = [0.66, 1.0, 0.82]; fill = [0.19, 0.74, 0.47]; rim = [0.73, 0.97, 1.0]; }
+        9 => { key = [0.72, 0.4, 1.0]; fill = [0.08, 0.81, 0.68]; rim = [0.96, 0.46, 0.74]; }
+        _ => {}
+    }
+    let lobe = |axis: [f32; 3], power: f32| {
+        (ray[0] * axis[0] + ray[1] * axis[1] + ray[2] * axis[2]).max(0.0).powf(power)
+    };
+    let key_lobe = lobe([-0.6, 0.8, 0.0], 9.0);
+    let fill_lobe = lobe([0.8, 0.0, 0.6], 3.0);
+    let rim_lobe = lobe([0.0, 0.6, -0.8], 16.0);
+    std::array::from_fn(|i| {
+        0.18 * fill[i] + 4.0 * key[i] * key_lobe + 0.9 * fill[i] * fill_lobe + 2.0 * rim[i] * rim_lobe
+    })
+}
+
 pub(crate) struct Importance {
     columns: u32,
     rows: u32,
@@ -300,3 +333,26 @@ fn importance_sampling_and_pdf_agree_after_rotation() {
     assert!(bright_samples > 230);
 }
 
+#[cfg(test)]
+#[test]
+fn studio_environments_peak_at_the_key_light_and_differ_from_each_other() {
+    // At the key axis the key lobe is 1 and the other two are almost zero.
+    let key_axis = [-0.6, 0.8, 0.0];
+    let peak = studio_radiance(1, key_axis, 0.0);
+    for (value, expected) in peak.iter().zip([4.0846, 3.8752, 3.5]) {
+        assert!((value - expected).abs() < 0.005, "{peak:?}");
+    }
+    // Turning the environment by an angle moves the peak by that angle, as in the shader.
+    let turned = studio_radiance(1, [key_axis[0] * 0.5_f64.cos() - key_axis[2] * 0.5_f64.sin(), 0.8,
+        key_axis[2] * 0.5_f64.cos() + key_axis[0] * 0.5_f64.sin()], -0.5);
+    assert!(turned.iter().zip(peak).all(|(a, b)| (a - b).abs() < 0.01), "{turned:?} {peak:?}");
+    // Styles 1 to 9 give nine different colours, all finite and not negative.
+    let direction = [0.3, 0.7, 0.2];
+    let colours: Vec<[f32; 3]> = (1..=9).map(|style| studio_radiance(style, direction, 0.4)).collect();
+    for (index, colour) in colours.iter().enumerate() {
+        assert!(colour.iter().all(|channel| channel.is_finite() && *channel >= 0.0), "{colour:?}");
+        for other in &colours[..index] {
+            assert_ne!(colour, other);
+        }
+    }
+}

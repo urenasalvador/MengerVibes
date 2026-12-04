@@ -64,6 +64,8 @@ fn grade(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     } else {
         color = textureLoad(accumulated, vec2<i32>(position.xy), 0).rgb;
     }
+    // Ray-traced AO can leave a negative average while few samples are in.
+    color = max(color, vec3<f32>(0.0));
     let coverage = textureLoad(accumulated, vec2<i32>(position.xy), 0).a;
     let transparent = camera[75].y > 0.5;
     let alpha = select(1.0, clamp(coverage, 0.0, 1.0), transparent);

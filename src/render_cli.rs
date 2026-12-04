@@ -42,7 +42,7 @@ pub(super) fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String
             "--width" => size[0] = Some(number(flag, value, 64, 8192)?),
             "--height" => size[1] = Some(number(flag, value, 64, 8192)?),
             "--samples" => {
-                samples = Some(number(flag, value, 1, crate::noise_sampling::MAX_SAMPLES)?)
+                samples = Some(number(flag, value, 1, crate::MAX_SAMPLES)?)
             }
             "--threads" => {
                 threads = Some(if value == "auto" {

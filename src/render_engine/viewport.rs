@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     time::{Duration, Instant},
@@ -28,11 +28,15 @@ pub struct ViewportRequest {
 
 impl ViewportRequest {
     fn matches(&self, other: &Self) -> bool {
+        self.image.samples == other.image.samples && self.matches_except_samples(other)
+    }
+
+    /// The same view and scene; only the sample target may differ.
+    fn matches_except_samples(&self, other: &Self) -> bool {
         self.mode == other.mode
             && self.projection == other.projection
             && self.image.width == other.image.width
             && self.image.height == other.image.height
-            && self.image.samples == other.image.samples
             && self.image.time_limit == other.image.time_limit
             && self.image.uniforms == other.image.uniforms
             && self.image.environment == other.image.environment
@@ -58,6 +62,43 @@ pub enum ViewportEvent {
     Progress(ViewportProgress),
 }
 
+/// Shared by the viewport session and a refining worker: the sample target can change while
+/// the worker runs, and a finished refinement leaves its accumulated image here so a higher
+/// target continues it instead of starting again.
+pub struct Continuation {
+    target: AtomicU32,
+    saved: Mutex<Option<(u32, Box<dyn std::any::Any + Send>)>>,
+}
+
+impl Continuation {
+    pub fn new(target: u32) -> Self {
+        Self { target: AtomicU32::new(target.max(1)), saved: Mutex::new(None) }
+    }
+
+    /// The current sample target.
+    pub fn target(&self) -> u32 {
+        self.target.load(Ordering::Relaxed).max(1)
+    }
+
+    fn set_target(&self, target: u32) {
+        self.target.store(target.max(1), Ordering::Relaxed);
+    }
+
+    /// Samples in the saved accumulation, if a refinement finished.
+    pub fn completed(&self) -> Option<u32> {
+        self.saved.lock().unwrap().as_ref().map(|(completed, _)| *completed)
+    }
+
+    /// Takes the saved accumulation and its sample count, to continue it.
+    pub fn take(&self) -> Option<(u32, Box<dyn std::any::Any + Send>)> {
+        self.saved.lock().unwrap().take()
+    }
+
+    pub fn save(&self, completed: u32, accumulation: Box<dyn std::any::Any + Send>) {
+        *self.saved.lock().unwrap() = Some((completed, accumulation));
+    }
+}
+
 /// An image-producing viewport backend. GPU backends can keep their frames on
 /// the device and encode directly into the presentation target instead.
 pub trait ViewportRenderer {
@@ -67,6 +108,18 @@ pub trait ViewportRenderer {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(ViewportEvent),
     ) -> Result<(), String>;
+
+    /// `render_viewport` for a session that can change the sample target or continue a finished
+    /// refinement. A backend that cannot just renders the request.
+    fn render_viewport_continuing(
+        &self,
+        request: &ViewportRequest,
+        cancel: &AtomicBool,
+        _continuation: &Continuation,
+        emit: &mut dyn FnMut(ViewportEvent),
+    ) -> Result<(), String> {
+        self.render_viewport(request, cancel, emit)
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +146,7 @@ struct Job<R> {
     next: Slot<R>,
     /// The last renderer and request the worker finished.
     last: Slot<R>,
+    continuation: Arc<Continuation>,
 }
 
 impl<R> Drop for Job<R> {
@@ -108,7 +162,7 @@ pub struct ViewportSession<R> {
     pub last_navigation_render: Option<Duration>,
     pub last_frame_mode: Option<ViewportMode>,
     job: Option<Job<R>>,
-    finished: Option<(R, Arc<ViewportRequest>)>,
+    finished: Option<(R, Arc<ViewportRequest>, Arc<Continuation>)>,
     pub progress: Option<ViewportProgress>,
     pub error: Option<String>,
 }
@@ -134,7 +188,20 @@ impl<R: ViewportRenderer + Clone + PartialEq + Send + 'static> ViewportSession<R
         request: ViewportRequest,
         wake: impl Fn() + Send + 'static,
     ) {
-        if let Some(job) = &self.job {
+        if let Some(job) = &mut self.job {
+            // A new sample target for the same view: the running refinement adopts it.
+            if job.request.mode == ViewportMode::Refine
+                && request.mode == ViewportMode::Refine
+                && job.renderer == renderer
+                && !job.cancel.load(Ordering::Relaxed)
+                && job.request.matches_except_samples(&request)
+            {
+                if job.request.image.samples != request.image.samples {
+                    job.continuation.set_target(request.image.samples);
+                    job.request = Arc::new(request);
+                }
+                return;
+            }
             if job.request.mode == ViewportMode::Navigation
                 && request.mode == ViewportMode::Navigation
                 && !job.cancel.load(Ordering::Relaxed)
@@ -152,15 +219,30 @@ impl<R: ViewportRenderer + Clone + PartialEq + Send + 'static> ViewportSession<R
             }
             return;
         }
-        if self
-            .finished
-            .as_ref()
-            .is_some_and(|(last, previous)| *last == renderer && previous.matches(&request))
+        let mut resume = None;
+        if let Some((last, previous, continuation)) = &self.finished
+            && *last == renderer
         {
-            return;
+            if previous.matches(&request) {
+                return;
+            }
+            // The same view with another sample target: a finished refinement with at least
+            // that many samples stays; a higher target continues from its accumulation.
+            if previous.mode == ViewportMode::Refine
+                && request.mode == ViewportMode::Refine
+                && previous.matches_except_samples(&request)
+                && let Some(completed) = continuation.completed()
+            {
+                if request.image.samples <= completed {
+                    return;
+                }
+                continuation.set_target(request.image.samples);
+                resume = Some(continuation.clone());
+            }
         }
         // The next job can replace the displayed image before it finishes.
         self.finished = None;
+        let continuation = resume.unwrap_or_else(|| Arc::new(Continuation::new(request.image.samples)));
         let request = Arc::new(request);
         let cancel = Arc::new(AtomicBool::new(false));
         let updates = Arc::new(Mutex::new(Updates::default()));
@@ -168,13 +250,14 @@ impl<R: ViewportRenderer + Clone + PartialEq + Send + 'static> ViewportSession<R
         let started = Instant::now();
         let next: Slot<R> = Arc::new(Mutex::new(None));
         let last: Slot<R> = Arc::new(Mutex::new(None));
-        let (work, abort, mailbox, backend, pending, finished) = (
+        let (work, abort, mailbox, backend, pending, finished, shared) = (
             request.clone(),
             cancel.clone(),
             updates.clone(),
             renderer.clone(),
             next.clone(),
             last.clone(),
+            continuation.clone(),
         );
         std::thread::spawn(move || {
             let mut last_progress_wake = Instant::now();
@@ -182,7 +265,7 @@ impl<R: ViewportRenderer + Clone + PartialEq + Send + 'static> ViewportSession<R
             let result = loop {
                 let frame_started = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    backend.render_viewport(&work, &abort, &mut |event| match event {
+                    backend.render_viewport_continuing(&work, &abort, &shared, &mut |event| match event {
                         ViewportEvent::Frame(frame) => {
                             let mut updates = mailbox.lock().unwrap();
                             // An overlay needs the latest complete image underneath it.
@@ -236,6 +319,7 @@ impl<R: ViewportRenderer + Clone + PartialEq + Send + 'static> ViewportSession<R
             result,
             next,
             last,
+            continuation,
         });
     }
 
@@ -267,13 +351,12 @@ impl<R: ViewportRenderer + Clone + PartialEq + Send + 'static> ViewportSession<R
                 }
                 Err(TryRecvError::Empty) => return frame,
             }
-            self.finished = Some(
-                job.last
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| (job.renderer.clone(), job.request.clone())),
-            );
+            let (renderer, request) = job.last
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| (job.renderer.clone(), job.request.clone()));
+            self.finished = Some((renderer, request, job.continuation.clone()));
         } else if matches!(result, Err(TryRecvError::Empty)) {
             return None;
         }

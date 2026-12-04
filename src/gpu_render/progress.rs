@@ -6,12 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::noise_sampling::ActiveTiles;
 
 /// Tiles sent per UI frame while refining at rest. One 256 x 128 tile does not fill the GPU, so
 /// measurements on an RTX 3090 (Preset 1, path tracing) gave about 1.0 s per sample at 1 tile per
 /// frame, 0.75 s at 2, 0.5 s at 4 and 0.35 s at 8, with UI frames of 32, 49, 55-76 and 114 ms.
-const MAX_TILES_PER_FRAME: u32 = 2;
+const MAX_TILES_PER_FRAME: u32 = 8;
 /// A UI frame slower than this halves the tiles per frame; one faster than `RAISE_BELOW` adds one.
 const LOWER_ABOVE: f32 = 0.150;
 const RAISE_BELOW: f32 = 0.100;
@@ -86,7 +85,6 @@ impl Progress {
     pub fn next_tiles(
         &mut self,
         tile_count: u32,
-        active: Option<&ActiveTiles>,
         frame_interval: f32,
     ) -> Range<u32> {
         if let Some(forced) = forced_tiles() {
@@ -98,11 +96,15 @@ impl Progress {
                 self.tiles_per_frame = (self.tiles_per_frame + 1).min(MAX_TILES_PER_FRAME);
             }
         }
-        let end = active.map_or(
-            (self.tile + self.tiles_per_frame).min(tile_count),
-            |tiles| tiles.batch_end(self.tile, self.tiles_per_frame),
-        );
+        let end = (self.tile + self.tiles_per_frame).min(tile_count);
         self.tile..end
+    }
+
+    /// A raised sample target reopens a finished refinement, so its time is measured again.
+    pub fn continue_to(&mut self, target: u32) {
+        if self.samples < target && self.elapsed.is_some() {
+            self.elapsed = None;
+        }
     }
 
     pub fn submitted_tiles(&mut self, started: Instant, next_tile: u32, tile_count: u32) {

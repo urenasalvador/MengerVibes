@@ -14,7 +14,6 @@ fn take_steps(ui: &Ui, response: &Response) -> f64 {
     }
     ui.input_mut(|input| {
         let mut steps = 0.0;
-        let mut consumed = false;
         input.events.retain(|event| {
             let Event::MouseWheel {
                 unit,
@@ -37,10 +36,13 @@ fn take_steps(ui: &Ui, response: &Response) -> f64 {
                 _ => 1.0,
             };
             steps += ticks * multiplier;
-            consumed = true;
             false
         });
-        if consumed {
+        // egui spreads one wheel tick over several frames, so the panel would keep scrolling
+        // in the frames after the tick that changed the value. While the pointer is on the
+        // field, none of that reaches the scroll area. Alt + wheel, which the field leaves
+        // alone, still scrolls.
+        if !input.modifiers.alt && !input.modifiers.mac_cmd {
             input.raw_scroll_delta = egui::Vec2::ZERO;
             input.smooth_scroll_delta = egui::Vec2::ZERO;
         }
@@ -96,15 +98,25 @@ pub(crate) fn apply<T: Numeric>(
     response
 }
 
+/// A slider whose label sits outside it: the wheel changes the value only over the track and
+/// the number, not over the label text.
 pub(crate) fn slider<T: Numeric>(
     ui: &mut Ui,
     value: &mut T,
     range: RangeInclusive<T>,
     step: f64,
+    label: &str,
     configure: impl FnOnce(Slider<'_>) -> Slider<'_>,
 ) -> Response {
-    let response = ui.add(configure(Slider::new(value, range.clone())));
-    apply(ui, response, value, range, step)
+    ui.horizontal(|ui| {
+        let response = ui.add(configure(Slider::new(value, range.clone())));
+        let response = apply(ui, response, value, range, step);
+        if !label.is_empty() {
+            ui.label(label);
+        }
+        response
+    })
+    .inner
 }
 
 pub(crate) fn drag<T: Numeric>(

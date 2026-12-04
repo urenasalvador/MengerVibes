@@ -12,7 +12,7 @@ pub enum Update {
     Finished(Result<PathBuf, String>),
 }
 
-pub fn spawn_gpu(project: Arc<Project>, tree: Id, device: wgpu::Device, queue: wgpu::Queue, pipelines: Arc<OnceLock<Pipelines>>, source: Arc<str>, request: Request, cancel: Arc<AtomicBool>, updates: Sender<Update>, window: Arc<winit::window::Window>) {
+pub fn spawn_gpu(project: Arc<Project>, tree: Id, device: wgpu::Device, queue: wgpu::Queue, pipelines: Arc<OnceLock<Pipelines>>, source: Arc<str>, request: Request, name: String, cancel: Arc<AtomicBool>, updates: Sender<Update>, window: Arc<winit::window::Window>) {
     std::thread::spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if cancel.load(Ordering::Relaxed) { return Err("Render cancelled".into()); }
@@ -26,7 +26,7 @@ pub fn spawn_gpu(project: Arc<Project>, tree: Id, device: wgpu::Device, queue: w
             window.request_redraw();
             let backend = GpuStill { device: &device, queue: &queue, pipelines, tree, options: &request };
             render_engine::render_png(&backend, &project, &request.shared(),
-                PngTarget::Directory(Path::new("renders")), &cancel, |fraction| {
+                PngTarget::Directory(Path::new("renders"), &name), &cancel, |fraction| {
                 let update = match request.denoise {
                     Some(backend) if fraction == 1.0 => Update::Denoising(backend),
                     _ => Update::Progress(fraction),
@@ -41,13 +41,13 @@ pub fn spawn_gpu(project: Arc<Project>, tree: Id, device: wgpu::Device, queue: w
 }
 
 pub(super) fn spawn_cpu(
-    project: Arc<mengervibes::math_graph::Project>, request: render_engine::Request,
+    project: Arc<mengervibes::math_graph::Project>, request: render_engine::Request, name: String,
     threads: Option<usize>,
     cancel: Arc<AtomicBool>, updates: Sender<Update>, window: Arc<winit::window::Window>,
 ) {
     std::thread::spawn(move || {
         let result = render_engine::render_png(&CpuDirect { threads, ..Default::default() }, &project, &request,
-            PngTarget::Directory(Path::new("renders")), &cancel, |fraction| {
+            PngTarget::Directory(Path::new("renders"), &name), &cancel, |fraction| {
             let _ = updates.send(Update::Progress(fraction));
             window.request_redraw();
         });
@@ -59,7 +59,7 @@ pub(super) fn spawn_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{gpu_render::still::{Captured, RenderWatchdog, capture_pixels, render_pixels}, noise_sampling};
+    use crate::{gpu_render::still::{Captured, RenderWatchdog, capture_pixels, render_pixels}};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -178,7 +178,6 @@ mod tests {
         gpu.uniforms[9] = crate::graph_render::GRAPH_ID;
         gpu.uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
         gpu.denoise = Some(denoise::Backend::Cpu);
-        gpu.noise = noise_sampling::Settings::new(0.01);
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("GPU adapter");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
@@ -216,7 +215,6 @@ mod tests {
         let mut request = app.still_request([1280, 512], 1);
         assert!(request.environment.is_some(), "Preset 1 HDRI is required");
         request.denoise = None;
-        request.noise = noise_sampling::Settings::new(0.01);
         request.uniforms[PATH_UNIFORM_OFFSET] = 0.0;
         request.uniforms[SCENE_OPTIONS_UNIFORM + 3] = 1.0;
         request.uniforms[9] = crate::graph_render::GRAPH_ID;
@@ -397,7 +395,6 @@ mod tests {
             max_errors[0], max_errors[1], max_errors[2], max_errors[3]);
         let mut request = app.still_request([128, 72], 4);
         request.denoise = None;
-        request.noise.enabled = false;
         request.time_limit = Duration::ZERO;
         request.uniforms[9] = crate::graph_render::GRAPH_ID;
         request.uniforms[PATH_UNIFORM_OFFSET] = 1.0;
@@ -470,7 +467,7 @@ mod tests {
         uniforms[9] = crate::graph_render::GRAPH_ID;
         uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&prepared.recipe.parameters);
         let mut request = Request { width: 64, height: 64, samples: 1, time_limit: Duration::ZERO,
-            denoise: None, uniforms, environment: None, noise: noise_sampling::Settings::new(0.01) };
+            denoise: None, uniforms, environment: None };
         let focus = |uniforms| crate::GpuViewport::pick_focus(
             &device, &queue, &camera, &prepared.focus, &prepared.focus_bind, uniforms, [0.0; 2],
         ).unwrap();
@@ -535,7 +532,7 @@ mod tests {
                 uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
             }
             let request = Request { width: 64, height: 64, samples: 1, time_limit: Duration::ZERO,
-                denoise: None, uniforms, environment: None, noise: noise_sampling::Settings::new(0.01) };
+                denoise: None, uniforms, environment: None };
             let pipelines = if use_nodes { &nodes } else { &built_in };
             let start = Instant::now();
             let image = render_pixels(&device, &queue, pipelines, &request, &cancel, 64, |_| {}).unwrap();
@@ -566,7 +563,7 @@ mod tests {
         uniforms[crate::GRAPH_PARAMETER_OFFSET..].copy_from_slice(&recipe.parameters);
         let request = Request {
             width: 64, height: 64, samples: 1, time_limit: Duration::ZERO, denoise: None,
-            uniforms, environment: None, noise: noise_sampling::Settings::new(0.01),
+            uniforms, environment: None,
         };
         let gpu = render_pixels(&device, &queue, &nodes, &request, &cancel, 64, |_| {}).unwrap();
         let cpu = render_engine::cpu::render(session.project(), id, &request.shared(), None, &cancel, |_| {}).unwrap();
@@ -682,7 +679,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut request = Request {
             width: 64, height: 64, samples: 1,
-            noise: noise_sampling::Settings::new(0.01), time_limit: Duration::ZERO, denoise: None,
+            time_limit: Duration::ZERO, denoise: None,
             uniforms: app.camera_uniforms([64.0, 64.0], None, [0.0; 4], true),
             environment: None,
         };
@@ -770,7 +767,7 @@ mod tests {
         uniforms[24..28].copy_from_slice(&[0.18, 0.48, 0.62, 0.5]);
         uniforms[28..36].copy_from_slice(&[1.0, 1.0, 1.0, 0.0, 0.6, 0.8, 1.0, 0.0]);
         uniforms[40..48].copy_from_slice(&[1.8, 1.5, 0.035, 0.4, 0.16, 0.20, 0.25, 1.0]);
-        let mut request = Request { width: 130, height: 130, samples: 4, noise: noise_sampling::Settings::new(0.01),
+        let mut request = Request { width: 130, height: 130, samples: 4,
             time_limit: Duration::ZERO, denoise: None, uniforms, environment: None };
         let cancel = AtomicBool::new(false);
         let tiled = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
@@ -787,17 +784,6 @@ mod tests {
         let limited = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
         assert_eq!(limited, first, "a small time limit must still cover every tile");
         request.time_limit = Duration::ZERO;
-        request.samples = 8;
-        request.noise = noise_sampling::Settings { enabled: true, threshold: 0.1, min_samples: 2 };
-        let adaptive = render_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap();
-        assert_eq!(adaptive.dimensions(), (130, 130));
-        assert!(adaptive.pixels().all(|pixel| pixel[3] == 255));
-        request.denoise = Some(denoise::Backend::Cpu);
-        let Captured::Hdr(adaptive_hdr) = capture_pixels(&device, &queue, &pipelines, &request, &cancel, 128, |_| {}).unwrap()
-            else { panic!("Expected adaptive denoising guides"); };
-        assert!(adaptive_hdr.guides()[0].iter().any(|rgb| rgb[0] > 0.0));
-        request.denoise = None;
-        request.noise.enabled = false;
         request.samples = 4;
         let mut compared = vec![tiled.clone()];
         for mode in [crate::pixel_sampling::PixelSampling::Sobol, crate::pixel_sampling::PixelSampling::Stbn] {
@@ -1039,7 +1025,6 @@ mod tests {
                 width: 64,
                 height: 64,
                 samples: 1,
-                noise: noise_sampling::Settings::new(0.01),
                 time_limit: Duration::ZERO,
                 denoise: None,
                 uniforms: app.camera_uniforms([64.0, 64.0], None, [0.0; 4], true),

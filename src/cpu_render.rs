@@ -83,8 +83,8 @@ fn cpu_path_tracing_adds_light_at_a_second_surface() {
 #[test]
 fn cpu_ambient_occlusion_darkens_occluded_surfaces() {
     use mengervibes::{math_graph::{Edit, Project, ProjectSession, menger_study}, render_engine::camera::*};
-    // The probes look for geometry close to the surface along its normal, so the scene needs
-    // crevices. A smooth sphere reads as unoccluded; a Menger sponge does not.
+    // The AO rays need geometry within the radius, so the scene needs crevices. A smooth sphere
+    // reads as unoccluded; a Menger sponge does not.
     let [root, cube, level] = menger_study(9, 1.1, [15.0, -22.0, 3.0]);
     let id = root.id;
     let mut project = ProjectSession::new(Project::new("CPU ambient occlusion"));

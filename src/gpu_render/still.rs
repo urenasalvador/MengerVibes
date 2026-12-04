@@ -13,7 +13,7 @@ use mengervibes::{
     render_engine::{self, StillRenderer},
 };
 
-use crate::{denoise, noise_sampling};
+use crate::denoise;
 
 const TILE_SIZE: u32 = 128;
 const MAX_SAMPLE_BATCH: u32 = 8;
@@ -24,7 +24,6 @@ pub(crate) struct Request {
     pub width: u32,
     pub height: u32,
     pub samples: u32,
-    pub noise: noise_sampling::Settings,
     pub time_limit: Duration,
     pub denoise: Option<denoise::Backend>,
     pub uniforms: [f32; crate::CAMERA_UNIFORM_FLOATS],
@@ -73,7 +72,6 @@ pub(crate) struct Pipelines {
     composite: wgpu::RenderPipeline,
     camera_layout: wgpu::BindGroupLayout,
     blue_noise: wgpu::TextureView,
-    noise: OnceLock<noise_sampling::Pipelines>,
     source: Arc<str>,
 }
 
@@ -135,20 +133,9 @@ impl Pipelines {
             composite,
             camera_layout,
             blue_noise,
-            noise: OnceLock::new(),
             source,
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn sample_pipeline(
-    device: &wgpu::Device,
-    camera_layout: &wgpu::BindGroupLayout,
-    entry: &'static str,
-    denoise: bool,
-) -> wgpu::RenderPipeline {
-    sample_pipeline_with_source(device, camera_layout, entry, denoise, crate::FRACTAL_SHADER)
 }
 
 pub(crate) fn sample_pipeline_with_source(
@@ -302,21 +289,8 @@ pub(crate) fn capture_pixels(
     if let Some(views) = &guide_views {
         attachments.extend(views);
     }
-    let noise = (!transparent)
-        .then(|| request.noise.plan(request.samples))
-        .flatten()
-        .map(|plan| {
-            let noise_pipelines = pipelines.noise.get_or_init(|| {
-                noise_sampling::Pipelines::with_source(device, true, pipelines.source.clone())
-            });
-            let buffers = noise_sampling::Buffers::new(device, noise_pipelines, &accum);
-            let samples =
-                noise_pipelines.sample_pipeline(device, &pipelines.camera_layout, denoise);
-            (plan, noise_pipelines, buffers, samples)
-        });
-    let pipeline = match &noise {
-        Some((_, _, _, samples)) => samples,
-        None if denoise => pipelines.denoise_samples.get_or_init(|| {
+    let pipeline = match denoise {
+        true => pipelines.denoise_samples.get_or_init(|| {
             sample_pipeline_with_source(
                 device,
                 &pipelines.camera_layout,
@@ -325,12 +299,9 @@ pub(crate) fn capture_pixels(
                 &pipelines.source,
             )
         }),
-        None => &pipelines.samples,
+        false => &pipelines.samples,
     };
-    let mut sample_attachments = attachments.clone();
-    if let Some((_, _, buffers, _)) = &noise {
-        sample_attachments.insert(1, &buffers.half_view);
-    }
+    let sample_attachments = attachments.clone();
     let out = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Export tile"),
         size: wgpu::Extent3d {
@@ -453,19 +424,9 @@ pub(crate) fn capture_pixels(
                 if sample > 0 && tile_deadline.is_some_and(|end| Instant::now() >= end) {
                     break;
                 }
-                let next_check = noise
-                    .as_ref()
-                    .map_or(request.samples, |(plan, _, _, _)| plan.next_check(sample));
-                let batch = batch_limit
-                    .min(request.samples - sample)
-                    .min(next_check - sample);
+                let batch = batch_limit.min(request.samples - sample);
                 let final_batch = sample + batch == request.samples;
                 let mut encoder = device.create_command_encoder(&Default::default());
-                if sample == 0 {
-                    if let Some((_, _, buffers, _)) = &noise {
-                        buffers.reset(&mut encoder);
-                    }
-                }
                 for slot in 0..batch {
                     let index = sample + slot;
                     values[22] = index as f32;
@@ -504,9 +465,6 @@ pub(crate) fn capture_pixels(
                     pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &camera_bind, &[stride * slot]);
-                    if let Some((_, _, buffers, _)) = &noise {
-                        pass.set_bind_group(1, &buffers.mask_bind, &[]);
-                    }
                     let weight = 1.0 / (index + 1) as f64;
                     pass.set_blend_constant(wgpu::Color {
                         r: weight,
@@ -516,27 +474,12 @@ pub(crate) fn capture_pixels(
                     });
                     pass.draw(0..3, 0..1);
                 }
-                let convergence = noise
-                    .as_ref()
-                    .filter(|_| sample + batch == next_check && next_check < request.samples)
-                    .map(|(plan, pipelines, buffers, _)| {
-                        buffers.check(
-                            device,
-                            queue,
-                            &mut encoder,
-                            pipelines,
-                            [width, height],
-                            *plan,
-                            sample + batch,
-                        )
-                    });
                 if final_batch {
                     copy_tile(&mut encoder);
                 }
                 queue.write_buffer(&uniform, 0, &batch_bytes[..(stride * batch) as usize]);
                 let started = Instant::now();
                 let submission = queue.submit(Some(encoder.finish()));
-                let convergence = convergence.map(noise_sampling::Readback::new);
                 if final_batch {
                     readback = Some(map_tile(&buffer));
                 }
@@ -561,11 +504,6 @@ pub(crate) fn capture_pixels(
                 {
                     progress((completed + u64::from(sample)) as f32 / total as f32);
                     last_progress = Instant::now();
-                }
-                if let Some(check) = convergence {
-                    if check.wait()? == 0 {
-                        break;
-                    }
                 }
             }
             let readback = readback.unwrap_or_else(|| {

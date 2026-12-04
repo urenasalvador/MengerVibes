@@ -22,8 +22,6 @@ struct Snapshot {
     viewport_denoise: Option<crate::denoise::Backend>,
     viewport_denoise_interval: u32,
     intelligent_sampling: bool,
-    viewport_noise: crate::noise_sampling::Settings,
-    render_noise: crate::noise_sampling::Settings,
     time_limit: f32,
     show_frame: bool,
 }
@@ -45,8 +43,6 @@ impl Snapshot {
             viewport_denoise: app.output.viewport_denoise,
             viewport_denoise_interval: app.output.viewport_denoise_interval,
             intelligent_sampling: app.output.intelligent_sampling,
-            viewport_noise: app.output.viewport_noise,
-            render_noise: app.output.render_noise,
             time_limit: app.output.time_limit,
             show_frame: app.show_frame,
         }
@@ -65,8 +61,6 @@ impl Snapshot {
         app.output.viewport_denoise = self.viewport_denoise;
         app.output.viewport_denoise_interval = self.viewport_denoise_interval;
         app.output.intelligent_sampling = self.intelligent_sampling;
-        app.output.viewport_noise = self.viewport_noise;
-        app.output.render_noise = self.render_noise;
         app.output.time_limit = self.time_limit;
         app.show_frame = self.show_frame;
         app.keys.clear();

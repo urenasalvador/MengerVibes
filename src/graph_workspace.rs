@@ -79,6 +79,20 @@ struct SavedState {
     hdri: Option<Arc<[u8]>>,
 }
 
+/// Darkens everything under the header while a PNG render runs, and takes its clicks. The
+/// header keeps the progress bar and Cancel render.
+fn dim_below(ctx: &egui::Context, top: f32) {
+    let screen = ctx.screen_rect();
+    let area = egui::Rect::from_min_max(egui::pos2(screen.left(), top), screen.right_bottom());
+    egui::Area::new(egui::Id::new("render_dim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(area.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+        });
+}
+
 #[derive(Default)]
 pub(super) struct GraphWorkspace {
     session: Option<ProjectSession>,
@@ -124,6 +138,16 @@ impl GraphWorkspace {
     }
     pub fn project_path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
+    }
+
+    /// Saves the project for "Save and close": to its file, or through the save dialog when it
+    /// has none. True when it is saved, so the program may exit.
+    pub(super) fn save_for_exit(&mut self, app: &super::App) -> bool {
+        match self.path.clone() {
+            Some(path) => self.save_to(app, path, true),
+            None => self.choose_save_path(app),
+        }
+        !self.is_dirty(app)
     }
 
     pub fn is_dirty(&self, app: &super::App) -> bool {
@@ -355,16 +379,19 @@ impl GraphWorkspace {
             .filter(|id| self.project().trees().contains_key(id))
             .or_else(|| self.project().trees().keys().next().copied());
 
-        egui::TopBottomPanel::top("math_workspace_header").show(ctx, |ui| {
+        let header = egui::TopBottomPanel::top("math_workspace_header").show(ctx, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                app.about_button(ui);
+                let idle = app.render_job.is_none();
+                ui.add_enabled_ui(idle, |ui| app.about_button(ui));
                 let size = egui::vec2(ui.available_width().max(0.0), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(
                     size,
                     egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                     |ui| {
-                        self.files(ui, app);
-                        self.workspace_menu(ui);
+                        ui.add_enabled_ui(idle, |ui| {
+                            self.files(ui, app);
+                            self.workspace_menu(ui);
+                        });
                         if ui
                             .add_enabled(app.render_job.is_none() && self.project().render_tree().is_some(), egui::Button::new("Render PNG"))
                             .clicked()
@@ -380,13 +407,13 @@ impl GraphWorkspace {
                             ui.label(&app.output.status);
                         }
                         if ui
-                            .add_enabled(app.history.can_undo(), egui::Button::new("Undo"))
+                            .add_enabled(idle && app.history.can_undo(), egui::Button::new("Undo"))
                             .clicked()
                         {
                             app.history_actions.push(super::history::Action::Undo);
                         }
                         if ui
-                            .add_enabled(app.history.can_redo(), egui::Button::new("Redo"))
+                            .add_enabled(idle && app.history.can_redo(), egui::Button::new("Redo"))
                             .clicked()
                         {
                             app.history_actions.push(super::history::Action::Redo);
@@ -399,6 +426,9 @@ impl GraphWorkspace {
             });
             self.render_progress_ui(ui, app);
         });
+        if app.render_job.is_some() {
+            dim_below(ctx, header.response.rect.bottom());
+        }
         self.show_workspace_dialog(ctx);
         self.show_tree_dialog(ctx);
         let workspace = self
@@ -425,12 +455,14 @@ impl GraphWorkspace {
             self.maximized = None;
         }
         let mut action = None;
+        let joins = layout::join_states(&workspace.layout);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let mut pane = |area: &Area, ui: &mut Ui, rect: Rect| {
-                    if let Some(next) = self.pane(area, ui, rect, app, occupied_viewport) {
+                    let join = joins.iter().find(|(id, _)| *id == area.id).and_then(|(_, join)| *join);
+                    if let Some(next) = self.pane(area, ui, rect, app, occupied_viewport, join) {
                         action = Some(next);
                     }
                 };
@@ -482,6 +514,9 @@ impl GraphWorkspace {
                 .desired_width(ui.available_width()).text("CPU preview"));
             return;
         }
+        // Fraction of a still refinement in progress, shown as "Pass n/total" on either device.
+        let mut refining = None;
+        let mut refined = false;
         let progress = if self.loading_preset.is_some() {
             Some(("Loading preset", None))
         } else if let Some(job) = &app.render_job {
@@ -491,6 +526,10 @@ impl GraphWorkspace {
             if let Some(error) = &app.cpu_viewport.session.error {
                 Some((error.as_str(), Some(0.0)))
             } else {
+                if let Some(ViewportProgress { mode: ViewportMode::Refine, fraction }) = app.cpu_viewport.session.progress
+                {
+                    if fraction < 1.0 { refining = Some(fraction); } else { refined = true; }
+                }
                 app.cpu_viewport.session.progress.map(|ViewportProgress { fraction, .. }| {
                     let label = if fraction < 1.0 {
                         "Refining viewport on CPU"
@@ -506,20 +545,21 @@ impl GraphWorkspace {
             Some(("Denoising viewport", None))
         } else {
             app.gpu_progress.fraction.map(|fraction| {
-                let label = if fraction < 1.0 { "Rendering viewport" } else { "Viewport complete" };
+                if fraction < 1.0 { refining = Some(fraction); } else { refined = true; }
+                let label = if fraction < 1.0 { "Refining viewport on GPU" } else { "GPU viewport complete" };
                 (label, Some(fraction))
             })
         };
         if let Some((label, fraction)) = progress {
             let decimals = usize::from(app.uses_cpu_viewport() && app.render_job.is_none());
-            let text = if self.loading_preset.is_none() && app.render_job.is_none() && app.uses_cpu_viewport()
-                && let Some(ViewportProgress { mode: ViewportMode::Refine, fraction }) = app.cpu_viewport.session.progress
-                && fraction < 1.0 && app.cpu_viewport.session.error.is_none()
-            {
+            let text = if let Some(fraction) = refining {
                 let total = app.still_sample_target().max(1);
                 let passes = fraction * total as f32;
                 let completed = (passes.floor() as u32).min(total - 1);
                 format!("{label}  ·  Pass {}/{}  ·  {:.0}%", completed + 1, total, (passes - completed as f32) * 100.0)
+            } else if refined {
+                let total = app.still_sample_target().max(1);
+                format!("{label}  ·  Pass {total}/{total}  ·  100%")
             } else {
                 fraction.map_or_else(|| label.to_owned(), |value| format!("{label}  {:.*}%", decimals, value * 100.0))
             };
@@ -671,7 +711,7 @@ impl GraphWorkspace {
                 if let Some(mut settings) = saved {
                     settings.output.width = settings.output.width.clamp(64, 8192);
                     settings.output.height = settings.output.height.clamp(64, 8192);
-                    settings.output.samples = settings.output.samples.clamp(1, super::noise_sampling::MAX_SAMPLES);
+                    settings.output.samples = settings.output.samples.clamp(1, super::MAX_SAMPLES);
                     settings.output.time_limit = settings.output.time_limit.clamp(0.0, 86400.0);
                     settings.output.viewport_denoise_interval = settings.output.viewport_denoise_interval.clamp(1, 512);
                     settings.output.status = std::mem::take(&mut app.output.status);
@@ -807,7 +847,6 @@ impl GraphWorkspace {
                 app.output.samples = settings.output.samples;
                 app.output.device = settings.output.device;
                 app.output.cpu_threads = settings.output.cpu_threads;
-                app.output.render_noise = settings.output.render_noise;
                 app.output.denoise = settings.output.denoise;
                 app.output.time_limit = settings.output.time_limit;
                 self.scene = settings.scene_graph;
@@ -1219,6 +1258,7 @@ impl GraphWorkspace {
         rect: Rect,
         app: &mut super::App,
         occupied_viewport: bool,
+        join: Option<bool>,
     ) -> Option<AreaEdit> {
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return None;
@@ -1281,7 +1321,17 @@ impl GraphWorkspace {
                     ),
                     ("Join with sibling", AreaEdit::Close(area.id)),
                 ] {
-                    if ui.button(label).clicked() {
+                    let joining = matches!(edit, AreaEdit::Close(_));
+                    let enabled = !joining || (join == Some(true) && self.maximized.is_none());
+                    let mut button = ui.add_enabled(enabled, egui::Button::new(label));
+                    if joining && !enabled {
+                        button = button.on_disabled_hover_text(match join {
+                            Some(false) => "The sibling is split into several areas: join those first.",
+                            None => "This area has no sibling.",
+                            Some(true) => "Restore the areas first.",
+                        });
+                    }
+                    if button.clicked() {
                         action = Some(edit);
                         ui.close_menu();
                         break;
@@ -1821,8 +1871,6 @@ mod tests {
         app.output.viewport_denoise = Some(crate::denoise::Backend::Gpu);
         app.output.viewport_denoise_interval = 17;
         app.output.intelligent_sampling = true;
-        app.output.viewport_noise = crate::noise_sampling::Settings { enabled: false, threshold: 0.24, min_samples: 7 };
-        app.output.render_noise = crate::noise_sampling::Settings { enabled: true, threshold: 0.03, min_samples: 11 };
         app.output.time_limit = 40.0;
         app.show_frame = false;
         app.adaptive_viewport.enabled = false;

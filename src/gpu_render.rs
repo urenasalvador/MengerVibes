@@ -2,13 +2,18 @@
 
 use std::sync::Arc;
 
+/// How many refinement tiles cover a region of the given size in pixels.
+pub(super) fn viewport_tile_grid([width, height]: [u32; 2]) -> [u32; 2] {
+    [width.div_ceil(crate::REFINE_TILE_WIDTH), height.div_ceil(crate::REFINE_TILE_HEIGHT)]
+}
+
 pub(super) mod graph;
 pub(super) mod progress;
 pub(super) mod still;
 
 use crate::{
     CAMERA_UNIFORM_BYTES, COMPOSITE_SHADER, FRACTAL_SHADER, REFINE_TILE_HEIGHT, REFINE_TILE_WIDTH,
-    adaptive_viewport, graph_render, hdri, intelligent_sampling, noise_sampling,
+    adaptive_viewport, graph_render, hdri, intelligent_sampling,
     pixel_sampling, viewport_denoise,
 };
 use mengervibes::render_engine::camera::*;
@@ -26,7 +31,6 @@ pub(super) struct ViewportPass {
 
 pub(super) struct Submission {
     pub drew_viewport: bool,
-    convergence: Option<wgpu::Buffer>,
     balance_buffer: Option<wgpu::Buffer>,
     wait_for_work: bool,
     preview_work: Option<adaptive_viewport::PreviewWork>,
@@ -73,13 +77,6 @@ pub(super) struct GpuViewport {
     pub(super) viewport_in_flight: Option<adaptive_viewport::InFlight>,
     pub(super) poll_redraw: bool,
     pub(super) viewport_timing: Option<adaptive_viewport::GpuTiming>,
-    pub(super) noise_pipelines: Arc<std::sync::OnceLock<noise_sampling::Pipelines>>,
-    pub(super) noise_compiling: [bool; 2],
-    pub(super) noise_buffers: Option<noise_sampling::Buffers>,
-    pub(super) noise_plan: Option<noise_sampling::Plan>,
-    pub(super) noise_pending: Option<noise_sampling::Readback>,
-    pub(super) noise_remaining: Option<u32>,
-    pub(super) noise_tiles: Option<noise_sampling::ActiveTiles>,
     pub(super) viewport_denoise: viewport_denoise::ViewportDenoise,
     pub(super) intelligent_sampling: intelligent_sampling::IntelligentSampling,
     pub(super) graph: Option<graph_render::Prepared>,
@@ -186,13 +183,6 @@ impl GpuViewport {
             viewport_in_flight: None,
             poll_redraw: false,
             viewport_timing,
-            noise_pipelines: Arc::default(),
-            noise_compiling: [false; 2],
-            noise_buffers: None,
-            noise_plan: None,
-            noise_pending: None,
-            noise_remaining: None,
-            noise_tiles: None,
             graph: None,
             legacy_source: FRACTAL_SHADER.into(),
         }
@@ -323,13 +313,6 @@ impl GpuViewport {
 
     pub(super) fn set_graph(&mut self, graph: Option<graph_render::Prepared>) {
         self.graph = graph;
-        self.noise_pipelines = Arc::default();
-        self.noise_compiling = [false; 2];
-        self.noise_buffers = None;
-        self.noise_pending = None;
-        self.noise_plan = None;
-        self.noise_remaining = None;
-        self.noise_tiles = None;
         self.intelligent_sampling = Default::default();
         self.viewport_denoise.configure(None, true);
         self.viewport_denoise.pipeline = None;
@@ -544,10 +527,6 @@ impl GpuViewport {
         self.last_viewport_composite = None;
         self.viewport_denoise.resize();
         self.intelligent_sampling.invalidate_view();
-        self.noise_buffers = None;
-        self.noise_pending = None;
-        self.noise_remaining = None;
-        self.noise_tiles = None;
     }
 
     pub(super) fn poll_viewport_denoise(&mut self) {
@@ -575,48 +554,6 @@ impl GpuViewport {
             source,
             wake,
         )
-    }
-
-    pub(super) fn prepare_noise_sampling(
-        &mut self,
-        denoise: bool,
-        wake: impl FnOnce() + Send + 'static,
-    ) -> bool {
-        if self
-            .noise_pipelines
-            .get()
-            .is_some_and(|pipelines| pipelines.ready(denoise))
-        {
-            return true;
-        }
-        let source = self.active_source().clone();
-        let requested = &mut self.noise_compiling[usize::from(denoise)];
-        if !*requested {
-            *requested = true;
-            let pipelines = self.noise_pipelines.clone();
-            let device = self.device.clone();
-            let camera = self.camera_layout.clone();
-            std::thread::spawn(move || {
-                pipelines
-                    .get_or_init(|| noise_sampling::Pipelines::with_source(&device, false, source))
-                    .sample_pipeline(&device, &camera, denoise);
-                wake();
-            });
-        }
-        false
-    }
-
-    pub(super) fn poll_noise_sampling(&mut self) {
-        if let Some(pending) = &self.noise_pending {
-            let _ = self.device.poll(wgpu::Maintain::Poll);
-            if let Some(result) = pending.poll() {
-                self.noise_pending = None;
-                if let Some((remaining, tiles)) = result {
-                    self.noise_remaining = Some(remaining);
-                    self.noise_tiles = Some(tiles);
-                }
-            }
-        }
     }
 
     pub(super) fn poll_viewport_work(&mut self) -> Option<Option<adaptive_viewport::PassStats>> {
@@ -663,12 +600,8 @@ impl GpuViewport {
         }
         let [region_x, region_y, region_width, region_height] =
             region_pixels(self.render_region, render_size);
-        let [columns, rows] = noise_sampling::viewport_tile_grid([region_width, region_height]);
-        let active_tiles = self
-            .noise_tiles
-            .as_ref()
-            .filter(|_| self.noise_plan.is_some());
-        let tile_count = active_tiles.map_or(columns * rows, noise_sampling::ActiveTiles::len);
+        let [columns, rows] = viewport_tile_grid([region_width, region_height]);
+        let tile_count = columns * rows;
         let sample_incomplete = refine_tiles
             .as_ref()
             .is_some_and(|tiles| tiles.end < tile_count);
@@ -708,7 +641,6 @@ impl GpuViewport {
             .viewport_timing
             .as_ref()
             .filter(|_| draw_scene && preview_work.is_some());
-        let mut convergence = None;
         if let Some((_, progressive)) = &viewport_pipelines
             && (advance || (progress.is_none() && preview_size.is_some()))
         {
@@ -728,19 +660,6 @@ impl GpuViewport {
                     target.size(),
                     &source,
                 );
-            let noise = self
-                .noise_plan
-                .filter(|_| advance)
-                .zip(self.noise_pipelines.get())
-                .map(|(plan, pipelines)| {
-                    let buffers = self.noise_buffers.get_or_insert_with(|| {
-                        noise_sampling::Buffers::new(&self.device, pipelines, target)
-                    });
-                    if index == 0 && first_tile {
-                        buffers.reset(encoder);
-                    }
-                    (plan, pipelines, buffers)
-                });
             let guided_sampling = advance && self.intelligent_sampling.enabled;
             let ray_guides = self
                 .intelligent_sampling
@@ -772,9 +691,6 @@ impl GpuViewport {
                 })
             };
             let mut attachments = vec![attachment(&accumulation_view)];
-            if let Some((_, _, buffers)) = &noise {
-                attachments.push(attachment(&buffers.half_view));
-            }
             if let Some(guides) = ray_guides.filter(|_| index == 0) {
                 attachments.push(attachment(guides.geometry()));
             }
@@ -788,14 +704,7 @@ impl GpuViewport {
                 timestamp_writes: timing.map(adaptive_viewport::GpuTiming::writes),
                 occlusion_query_set: None,
             });
-            if let Some((_, pipelines, buffers)) = &noise {
-                pass.set_pipeline(pipelines.sample_pipeline(
-                    &self.device,
-                    &self.camera_layout,
-                    denoise_guides,
-                ));
-                pass.set_bind_group(1, &buffers.mask_bind, &[]);
-            } else if let Some(guides) = ray_guides {
+            if let Some(guides) = ray_guides {
                 guides.bind(&mut pass, index == 0, denoise_guides);
             } else {
                 let pipeline = self
@@ -818,11 +727,8 @@ impl GpuViewport {
             if let Some([width, height]) = preview_size {
                 pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
             }
-            if let Some(tiles) = refine_tiles
-                .or_else(|| active_tiles.filter(|_| advance).map(|tiles| 0..tiles.len()))
-            {
-                for index in tiles {
-                    let tile = active_tiles.map_or(index, |tiles| tiles.tile(index));
+            if let Some(tiles) = refine_tiles {
+                for tile in tiles {
                     let x = (tile % columns) * REFINE_TILE_WIDTH;
                     let y = (tile / columns) * REFINE_TILE_HEIGHT;
                     pass.set_scissor_rect(
@@ -838,19 +744,6 @@ impl GpuViewport {
                 pass.draw(0..3, 0..1);
             }
             drop(pass);
-            if let Some((plan, pipelines, buffers)) = noise {
-                if !sample_incomplete && index + 1 == plan.next_check(index) {
-                    convergence = Some(buffers.check(
-                        &self.device,
-                        &self.queue,
-                        encoder,
-                        pipelines,
-                        render_size,
-                        plan,
-                        index + 1,
-                    ));
-                }
-            }
             if guided_sampling && !sample_incomplete {
                 if let Some(guides) = ray_guides.filter(|_| index == 0) {
                     guides.save_first_sample(encoder, target, render_size);
@@ -966,7 +859,6 @@ impl GpuViewport {
             .map(|samples| samples + u32::from(advance && !sample_incomplete));
         Submission {
             drew_viewport: has_viewport_pass,
-            convergence,
             balance_buffer,
             wait_for_work: adaptive
                 && draw_scene
@@ -980,7 +872,6 @@ impl GpuViewport {
 
     pub(super) fn on_submitted(&mut self, submission: Submission) -> Presentation {
         let Submission {
-            convergence,
             balance_buffer,
             wait_for_work,
             preview_work,
@@ -988,9 +879,6 @@ impl GpuViewport {
             record_samples,
             ..
         } = submission;
-        if let Some(buffer) = convergence {
-            self.noise_pending = Some(noise_sampling::Readback::new(buffer));
-        }
         if wait_for_work {
             let timing = self
                 .viewport_timing

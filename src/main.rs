@@ -24,7 +24,6 @@ mod render_cli;
 mod startup;
 mod pixel_sampling;
 mod intelligent_sampling;
-mod noise_sampling;
 mod numeric_wheel;
 #[cfg(test)]
 mod sampling_benchmark;
@@ -51,9 +50,9 @@ const DETAIL_QUALITY: std::ops::RangeInclusive<f32> = 0.5..=8.0;
 const SMOOTHNESS: std::ops::RangeInclusive<f32> = 0.0..=0.2;
 const SMOOTHNESS_KEY_FLOOR: f32 = 0.000020;
 const FRACTAL_SHADER: &str = concat!(include_str!("contrast.wgsl"), "\n", include_str!("fractal_kernels.wgsl"), "\n", include_str!("fractal.wgsl"), "\n",
-    include_str!("path_tracer.wgsl"), "\n", include_str!("pixel_sampling.wgsl"), "\n", include_str!("intelligent_sampling.wgsl"), "\n",
-    include_str!("noise_sampling.wgsl"));
+    include_str!("path_tracer.wgsl"), "\n", include_str!("pixel_sampling.wgsl"), "\n", include_str!("intelligent_sampling.wgsl"));
 const COMPOSITE_SHADER: &str = concat!(include_str!("contrast.wgsl"), "\n", include_str!("composite.wgsl"));
+const MAX_SAMPLES: u32 = 4096;
 const REFINE_TILE_WIDTH: u32 = 256;
 const REFINE_TILE_HEIGHT: u32 = 128;
 const STANDARD_MATERIAL: u32 = 4;
@@ -180,7 +179,10 @@ struct Lighting {
     environment_rotation: f32,
     show_environment: bool,
     bounces: u32,
+    #[serde(default = "full_saturation")]
+    environment_saturation: f32,
 }
+fn full_saturation() -> f32 { 1.0 }
 impl Default for Lighting {
     fn default() -> Self {
         Self {
@@ -189,7 +191,7 @@ impl Default for Lighting {
             environment_strength: 0.25, environment_color: [1.0; 3], angular_radius: 0.0,
             enabled: true, shadows: true,
             path_traced: false, environment: 0, environment_rotation: 0.0,
-            show_environment: false, bounces: 4,
+            show_environment: false, bounces: 4, environment_saturation: 1.0,
         }
     }
 }
@@ -668,19 +670,25 @@ fn precision_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeIn
             }
         })
     });
-    let mut slider = egui::Slider::from_get_set(f64::from(lo)..=f64::from(hi), |edit| {
-        if let Some(edited) = edit {
-            *value = fine_value.unwrap_or(edited as f32).clamp(lo, hi);
-        }
-        f64::from(*value)
-    }).text(label).logarithmic(logarithmic).clamping(egui::SliderClamping::Edits);
-    if logarithmic && lo == 0.0 {
-        slider = slider.smallest_positive(f64::from(log_floor)).smart_aim(false);
-    }
-    if degree_step { slider = slider.step_by(if shift { 0.1 } else { 1.0 }).fixed_decimals(1).suffix("°"); }
-    let response = ui.add(slider);
     let step = if degree_step { 1.0 } else { numeric_wheel::slider_step(f64::from(lo), f64::from(hi)) };
-    numeric_wheel::apply(ui, response, value, range, step)
+    // The label sits outside the slider, so the wheel changes the value only over the track
+    // and the number, not over the label text.
+    ui.horizontal(|ui| {
+        let mut slider = egui::Slider::from_get_set(f64::from(lo)..=f64::from(hi), |edit| {
+            if let Some(edited) = edit {
+                *value = fine_value.unwrap_or(edited as f32).clamp(lo, hi);
+            }
+            f64::from(*value)
+        }).logarithmic(logarithmic).clamping(egui::SliderClamping::Edits);
+        if logarithmic && lo == 0.0 {
+            slider = slider.smallest_positive(f64::from(log_floor)).smart_aim(false);
+        }
+        if degree_step { slider = slider.step_by(if shift { 0.1 } else { 1.0 }).fixed_decimals(1).suffix("°"); }
+        let response = ui.add(slider);
+        let response = numeric_wheel::apply(ui, response, value, range, step);
+        if !label.is_empty() { ui.label(label); }
+        response
+    }).inner
 }
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Camera {
@@ -761,6 +769,7 @@ impl Camera {
         self.look_roll = project(base_up).atan2(project(base_right)) - self.roll;
     }
 
+    #[cfg(test)]
     fn set_roll(&mut self, roll: f32) {
         self.roll = roll;
         if roll == 0.0 {
@@ -801,6 +810,8 @@ fn install_interface_font(ctx: &egui::Context) {
         family.insert(0, "Roboto".to_owned());
     }
     ctx.set_fonts(fonts);
+    // Labels are plain text: no text cursor over them and no selection.
+    ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
 }
 
 fn text_edit_is_focused(ctx: &egui::Context) -> bool {
@@ -834,9 +845,10 @@ struct OutputSettings {
     denoise: Option<denoise::Backend>, viewport_denoise: Option<denoise::Backend>,
     viewport_denoise_interval: u32,
     intelligent_sampling: bool,
-    viewport_noise: noise_sampling::Settings,
-    render_noise: noise_sampling::Settings,
     time_limit: f32,
+    /// Starts the name of each PNG; lasts for the session.
+    #[serde(skip)]
+    png_name: String,
     #[serde(skip)]
     status: String,
     #[serde(skip)]
@@ -845,8 +857,7 @@ struct OutputSettings {
 impl Default for OutputSettings { fn default() -> Self { Self {
     width: 1920, height: 1080, samples: 16, device: cpu_render::Device::Auto, cpu_threads: None, denoise: None, viewport_denoise: None,
     viewport_denoise_interval: viewport_denoise::DEFAULT_INTERVAL, intelligent_sampling: false,
-    viewport_noise: noise_sampling::Settings::new(0.1), render_noise: noise_sampling::Settings::new(0.01),
-    time_limit: 0.0, status: String::new(), progress: 0.0,
+    time_limit: 0.0, png_name: "render".into(), status: String::new(), progress: 0.0,
 } } }
 struct RenderJob {
     receiver: std::sync::mpsc::Receiver<export::Update>,
@@ -856,7 +867,7 @@ struct RenderJob {
 
 struct App {
     cpu_viewport: cpu_viewport::CpuViewport,
-    scene_frame: graph_workspace::scene::SceneFrame, displayed_title: String, graph_workspace: graph_workspace::GraphWorkspace, gpu_progress: gpu_render::progress::Progress, pixel_sampling: pixel_sampling::PixelSampling, adaptive_viewport: adaptive_viewport::AdaptiveViewport, hdri: Option<hdri::Panorama>, hdri_input: String, hdri_status: String, about: about::About, startup: startup::Startup, event_proxy: Option<winit::event_loop::EventLoopProxy<startup::Event>>, window: Option<Arc<Window>>, renderer: Option<Renderer>, camera: Camera, keys: HashSet<KeyCode>, looking: bool, last_frame: Instant, slice: Option<f32>, power: f32, fractal: Fractal, mutation: MutationStage, extra_mutations: Vec<MutationStage>, base_weight: f32, menger_parameters: MengerParameters, mandelbox_parameters: MandelboxParameters, mandelbulb_parameters: MandelbulbParameters, fold_parameters: FoldParameters, sierpinski: SierpinskiParameters, four_branch: FourBranchParameters, orbit_depths: OrbitDepths, diagnostic: bool, material: u32, material_settings: [f32; 5], material_finish: SurfaceFinish, custom_finish: SurfaceFinish, matcap: MatcapMaterial, ao: bool, ao_strength: f32, ao_radius: f32, exposure: f32, contrast: f32, normal_smoothing: f32, quality: f32, distant_filter: f32, lighting: Lighting, still_samples: u32, moving_samples: u32, moving_bounces: u32, ui_deadline: Option<Instant>, last_scene: Vec<f32>, egui_ctx: egui::Context, egui_state: Option<egui_winit::State>, preset_status: String, presets: preset_gallery::Gallery, capture_slot: Option<mengervibes::math_graph::Id>, output: OutputSettings, render_job: Option<RenderJob>, start_export: bool, effects: CameraEffects, background_color: [f32; 3], show_frame: bool, frame: Option<egui::Rect>, picking_white_balance: bool, white_balance_point: Option<[f32; 2]>, picking_focus: bool, focus_point: Option<[f32; 2]>, focus_status: String, history: history::History, history_actions: Vec<history::Action>, modifiers: winit::keyboard::ModifiersState }
+    scene_frame: graph_workspace::scene::SceneFrame, displayed_title: String, graph_workspace: graph_workspace::GraphWorkspace, gpu_progress: gpu_render::progress::Progress, pixel_sampling: pixel_sampling::PixelSampling, adaptive_viewport: adaptive_viewport::AdaptiveViewport, hdri: Option<hdri::Panorama>, hdri_input: String, hdri_status: String, about: about::About, close_dialog: bool, exit_requested: bool, speed_shown: Option<Instant>, startup: startup::Startup, event_proxy: Option<winit::event_loop::EventLoopProxy<startup::Event>>, window: Option<Arc<Window>>, renderer: Option<Renderer>, camera: Camera, keys: HashSet<KeyCode>, looking: bool, last_frame: Instant, slice: Option<f32>, power: f32, fractal: Fractal, mutation: MutationStage, extra_mutations: Vec<MutationStage>, base_weight: f32, menger_parameters: MengerParameters, mandelbox_parameters: MandelboxParameters, mandelbulb_parameters: MandelbulbParameters, fold_parameters: FoldParameters, sierpinski: SierpinskiParameters, four_branch: FourBranchParameters, orbit_depths: OrbitDepths, diagnostic: bool, material: u32, material_settings: [f32; 5], material_finish: SurfaceFinish, custom_finish: SurfaceFinish, matcap: MatcapMaterial, ao: bool, ao_strength: f32, ao_radius: f32, exposure: f32, contrast: f32, normal_smoothing: f32, quality: f32, distant_filter: f32, lighting: Lighting, still_samples: u32, moving_samples: u32, moving_bounces: u32, ui_deadline: Option<Instant>, last_scene: Vec<f32>, egui_ctx: egui::Context, egui_state: Option<egui_winit::State>, preset_status: String, presets: preset_gallery::Gallery, capture_slot: Option<mengervibes::math_graph::Id>, output: OutputSettings, render_job: Option<RenderJob>, start_export: bool, effects: CameraEffects, background_color: [f32; 3], show_frame: bool, frame: Option<egui::Rect>, picking_white_balance: bool, white_balance_point: Option<[f32; 2]>, picking_focus: bool, focus_point: Option<[f32; 2]>, focus_status: String, history: history::History, history_actions: Vec<history::Action>, modifiers: winit::keyboard::ModifiersState }
 /// The preview of a preset: the part of a window capture inside `crop` (the render frame, in
 /// points), scaled to fit 200 x 140 without changing its shape. Without a crop the whole image.
 fn preset_thumbnail(image: &image::RgbaImage, crop: Option<egui::Rect>, pixels_per_point: f32) -> image::RgbaImage {
@@ -880,7 +891,7 @@ impl Default for App {
     fn default() -> Self {
         let camera = Camera::starting_view();
         let effects = CameraEffects { focal: STARTING_FOCAL_MM, ..CameraEffects::default() };
-        Self { cpu_viewport: Default::default(), scene_frame: Default::default(), displayed_title: String::new(), graph_workspace: graph_workspace::GraphWorkspace::default(), gpu_progress: Default::default(), pixel_sampling: pixel_sampling::PixelSampling::default(), adaptive_viewport: adaptive_viewport::AdaptiveViewport::default(), hdri: None, hdri_input: String::new(), hdri_status: String::new(), about: about::About::default(), startup: startup::Startup::default(), event_proxy: None, window: None, renderer: None, camera, keys: HashSet::new(), looking: false, last_frame: Instant::now(), slice: None, power: 8.0, fractal: Fractal::default(), mutation: MutationStage::default(), extra_mutations: Vec::new(), base_weight: 1.0, menger_parameters: MengerParameters::default(), mandelbox_parameters: MandelboxParameters::default(), mandelbulb_parameters: MandelbulbParameters::default(), fold_parameters: FoldParameters::default(), sierpinski: SierpinskiParameters::default(), four_branch: FourBranchParameters::default(), orbit_depths: OrbitDepths::default(), diagnostic: false, material: MATCAP_MATERIAL, material_settings: DIFFUSE_DEFAULTS, material_finish: SurfaceFinish::default(), custom_finish: SurfaceFinish::default(), matcap: MatcapMaterial::default(), ao: false, ao_strength: 0.5, ao_radius: 0.048, exposure: 0.0, contrast: 1.0, normal_smoothing: 0.002, quality: 1.0, distant_filter: 2.0, lighting: Lighting::default(), still_samples: DEFAULT_VIEWPORT_SAMPLES, moving_samples: 1, moving_bounces: 1, ui_deadline: None, last_scene: Vec::new(), egui_ctx: egui::Context::default(), egui_state: None, preset_status: String::new(), presets: preset_gallery::Gallery::default(), capture_slot: None, output: OutputSettings::default(), render_job: None, start_export: false, effects, background_color: DEFAULT_BACKGROUND, show_frame: true, frame: None, picking_white_balance: false, white_balance_point: None, picking_focus: false, focus_point: None, focus_status: String::new(), history: history::History::default(), history_actions: Vec::new(), modifiers: winit::keyboard::ModifiersState::empty() }
+        Self { cpu_viewport: Default::default(), scene_frame: Default::default(), displayed_title: String::new(), graph_workspace: graph_workspace::GraphWorkspace::default(), gpu_progress: Default::default(), pixel_sampling: pixel_sampling::PixelSampling::default(), adaptive_viewport: adaptive_viewport::AdaptiveViewport::default(), hdri: None, hdri_input: String::new(), hdri_status: String::new(), about: about::About::default(), close_dialog: false, exit_requested: false, speed_shown: None, startup: startup::Startup::default(), event_proxy: None, window: None, renderer: None, camera, keys: HashSet::new(), looking: false, last_frame: Instant::now(), slice: None, power: 8.0, fractal: Fractal::default(), mutation: MutationStage::default(), extra_mutations: Vec::new(), base_weight: 1.0, menger_parameters: MengerParameters::default(), mandelbox_parameters: MandelboxParameters::default(), mandelbulb_parameters: MandelbulbParameters::default(), fold_parameters: FoldParameters::default(), sierpinski: SierpinskiParameters::default(), four_branch: FourBranchParameters::default(), orbit_depths: OrbitDepths::default(), diagnostic: false, material: MATCAP_MATERIAL, material_settings: DIFFUSE_DEFAULTS, material_finish: SurfaceFinish::default(), custom_finish: SurfaceFinish::default(), matcap: MatcapMaterial::default(), ao: false, ao_strength: 0.5, ao_radius: 0.048, exposure: 0.0, contrast: 1.0, normal_smoothing: 0.002, quality: 1.0, distant_filter: 2.0, lighting: Lighting::default(), still_samples: DEFAULT_VIEWPORT_SAMPLES, moving_samples: 1, moving_bounces: 1, ui_deadline: None, last_scene: Vec::new(), egui_ctx: egui::Context::default(), egui_state: None, preset_status: String::new(), presets: preset_gallery::Gallery::default(), capture_slot: None, output: OutputSettings::default(), render_job: None, start_export: false, effects, background_color: DEFAULT_BACKGROUND, show_frame: true, frame: None, picking_white_balance: false, white_balance_point: None, picking_focus: false, focus_point: None, focus_status: String::new(), history: history::History::default(), history_actions: Vec::new(), modifiers: winit::keyboard::ModifiersState::empty() }
     }
 }
 
@@ -954,7 +965,7 @@ impl App {
     fn viewport_scene(&self, size: winit::dpi::PhysicalSize<u32>, projection: [f32; 4]) -> Vec<f32> {
         let mut scene = vec![self.camera.position[0], self.camera.position[1], self.camera.position[2], self.camera.yaw, self.camera.pitch, self.camera.roll, self.slice.is_some() as u8 as f32, self.slice.unwrap_or(0.0), self.power, self.fractal.value(), self.diagnostic as u8 as f32, self.material as f32, self.ao as u8 as f32, self.ao_strength, self.ao_radius, self.exposure, self.normal_smoothing, self.quality, self.distant_filter, self.lighting.color[0], self.lighting.color[1], self.lighting.color[2], self.lighting.roughness, self.lighting.metallic, self.lighting.light_color[0], self.lighting.light_color[1], self.lighting.light_color[2], self.lighting.azimuth, self.lighting.elevation, self.lighting.intensity, size.width as f32, size.height as f32];
         scene.extend(self.lighting.environment_color);
-        scene.extend([self.lighting.environment_strength, self.lighting.angular_radius]);
+        scene.extend([self.lighting.environment_strength, self.lighting.angular_radius, self.lighting.environment_saturation]);
         scene.extend(self.lighting.path_preset());
         scene.extend([
             flag(self.scene_frame.view_camera), self.scene_frame.grade.code(),
@@ -1066,7 +1077,7 @@ impl App {
     fn still_request(&self, [width, height]: [u32; 2], samples: u32) -> gpu_render::still::Request {
         let transparent = self.scene_frame.film.as_ref().is_some_and(|film| film.transparent);
         gpu_render::still::Request {
-            width, height, samples, noise: self.output.render_noise,
+            width, height, samples,
             time_limit: Duration::from_secs_f32(self.output.time_limit.max(0.0).min(86400.0)),
             denoise: if transparent { None } else { self.output.denoise },
             uniforms: self.camera_uniforms([width as f32, height as f32], None, [0.0; 4], true),
@@ -1097,14 +1108,17 @@ impl App {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut compiling = false;
         if export_cpu {
-            export::spawn_cpu(project, request.shared(), self.output.cpu_threads, cancel.clone(), sender, window.clone());
+            export::spawn_cpu(project, request.shared(), self.output.png_name.clone(), self.output.cpu_threads, cancel.clone(), sender, window.clone());
         } else {
             let Some(renderer) = &self.renderer else { return; };
             let Some(graph) = &renderer.viewport.graph else { return; };
             compiling = graph.export.get().is_none();
-            export::spawn_gpu(project, graph.recipe.tree, renderer.viewport.device.clone(), renderer.viewport.queue.clone(), graph.export.clone(), graph.recipe.source.clone(), request, cancel.clone(), sender, window.clone());
+            export::spawn_gpu(project, graph.recipe.tree, renderer.viewport.device.clone(), renderer.viewport.queue.clone(), graph.export.clone(), graph.recipe.source.clone(), request, self.output.png_name.clone(), cancel.clone(), sender, window.clone());
         }
         self.render_job = Some(RenderJob { receiver, cancel, compiling });
+        self.keys.clear();
+        self.looking = false;
+        self.camera.velocity = [0.0; 3];
         self.output.progress = 0.0;
         self.output.status = if compiling { "Compiling PNG shaders" } else { "Rendering PNG" }.into();
         window.request_redraw();
@@ -1129,7 +1143,95 @@ impl App {
         workspace.apply_scene_graph(self);
         self.graph_workspace = workspace;
         self.about.show(ctx, self.event_proxy.as_ref());
+        self.close_dialog_ui(ctx);
+        self.speed_notice(ctx);
     }
+    /// After the wheel changes the navigation speed, the new value shows in the lower left
+    /// corner of the viewport for a moment and then fades out.
+    fn speed_notice(&mut self, ctx: &egui::Context) {
+        const SHOWN: f32 = 1.5;
+        const FADE: f32 = 0.5;
+        let Some(shown) = self.speed_shown else { return };
+        let age = shown.elapsed().as_secs_f32();
+        let Some(viewport) = self.graph_workspace.viewport.filter(|_| age < SHOWN + FADE) else {
+            self.speed_shown = None;
+            return;
+        };
+        let opacity = if age <= SHOWN { 1.0 } else { 1.0 - (age - SHOWN) / FADE };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("speed_notice")));
+        let galley = painter.layout_no_wrap(
+            format!("Speed {:.3}", self.camera.speed),
+            egui::FontId::proportional(14.0),
+            egui::Color32::from_white_alpha((235.0 * opacity) as u8),
+        );
+        let origin = viewport.left_bottom() + egui::vec2(10.0, -10.0 - galley.size().y);
+        let background = egui::Rect::from_min_size(origin, galley.size()).expand2(egui::vec2(8.0, 4.0));
+        painter.rect_filled(background, 4.0, egui::Color32::from_black_alpha((150.0 * opacity) as u8));
+        painter.galley(origin, galley, egui::Color32::WHITE);
+        ctx.request_repaint();
+    }
+    /// Closing the window exits at once when there is nothing to lose; with unsaved changes or
+    /// a PNG render running it opens the close dialog instead. True when the program may exit.
+    fn confirm_close(&mut self) -> bool {
+        if !(self.graph_workspace.is_dirty(self) || self.render_job.is_some()) {
+            return true;
+        }
+        self.keys.clear();
+        self.looking = false;
+        self.camera.velocity = [0.0; 3];
+        self.close_dialog = true;
+        false
+    }
+    /// The close dialog, in the style of About: Save and close, Close without saving, Cancel
+    /// (also Escape or a click outside). Cancel keeps everything running, a PNG render included.
+    fn close_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.close_dialog {
+            return;
+        }
+        enum Choice { Save, Discard, Cancel }
+        let rendering = self.render_job.is_some();
+        let dialog = egui::Modal::new(egui::Id::new("close_mengervibes")).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 40.0).clamp(200.0, 420.0));
+            ui.heading(format!("Close {APP_NAME}"));
+            ui.label(if self.graph_workspace.is_dirty(self) {
+                "The project has unsaved changes."
+            } else {
+                "The project is saved."
+            });
+            if rendering {
+                ui.label("The PNG render in progress stops if you close.");
+            }
+            ui.separator();
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                if ui.button("Save and close").clicked() { choice = Some(Choice::Save); }
+                if ui.button("Close without saving").clicked() { choice = Some(Choice::Discard); }
+                if ui.button("Cancel").clicked() { choice = Some(Choice::Cancel); }
+            });
+            choice
+        });
+        let choice = if dialog.should_close() { Some(Choice::Cancel) } else { dialog.inner };
+        match choice {
+            Some(Choice::Save) => {
+                self.close_dialog = false;
+                let mut workspace = std::mem::take(&mut self.graph_workspace);
+                // A save that did not happen (cancelled file dialog, write error) keeps the program open.
+                let saved = workspace.save_for_exit(self);
+                self.graph_workspace = workspace;
+                self.exit_requested = saved;
+            }
+            Some(Choice::Discard) => {
+                self.close_dialog = false;
+                self.exit_requested = true;
+            }
+            Some(Choice::Cancel) => self.close_dialog = false,
+            None => {}
+        }
+        if self.exit_requested { ctx.request_repaint(); }
+    }
+    /// While About or the close dialog is open, or a PNG render runs, the camera and the
+    /// shortcuts stay still.
+    fn input_blocked(&self) -> bool { self.about.open || self.close_dialog || self.render_job.is_some() }
     fn about_button(&mut self, ui: &mut egui::Ui) {
         if ui.small_button("About").clicked() {
             self.keys.clear();
@@ -1257,7 +1359,7 @@ impl App {
         });
         if let Some(threads) = &mut self.output.cpu_threads {
             *threads = (*threads).clamp(1, maximum);
-            numeric_wheel::slider(ui, threads, 1..=maximum, 1.0, |slider| slider.text("Threads"));
+            numeric_wheel::slider(ui, threads, 1..=maximum, 1.0, "Threads", |slider| slider);
         }
         if self.uses_cpu_viewport() {
             ui.small("The CPU viewport renders the same materials and sun as the GPU. While moving it uses a smaller image and skips cast shadows.");
@@ -1282,11 +1384,12 @@ impl App {
             }).response.on_hover_text("Subpixel sampling for the viewport and PNG renders.");
         ui.heading("Render PNG");
         ui.add_enabled_ui(self.render_job.is_none(), |ui| {
-            if self.output.device == cpu_render::Device::Cpu {
-                numeric_wheel::slider(ui, &mut self.output.samples, 1..=4096, 1.0, |slider| slider.logarithmic(true).text("Samples"));
-            } else {
-                Self::noise_controls(ui, "render_noise", &mut self.output.render_noise, &mut self.output.samples);
-            }
+            numeric_wheel::slider(ui, &mut self.output.samples, 1..=4096, 1.0, "Samples", |slider| slider.logarithmic(true));
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut self.output.png_name).desired_width(f32::INFINITY).hint_text("render"))
+                    .on_hover_text("Starts the file name: name_yymmdd_hhmm_time.png, saved in the renders folder.");
+            });
             ui.horizontal(|ui| {
                 ui.label("Time Limit");
                 numeric_wheel::drag(ui, &mut self.output.time_limit, 0.0..=86400.0, 0.1, |field| field.speed(0.1).suffix(" s"))
@@ -1302,7 +1405,7 @@ impl App {
         if self.lighting.path_traced {
             ui.separator();
             ui.heading("Light Paths");
-            numeric_wheel::slider(ui, &mut self.lighting.bounces, 1..=8, 1.0, |slider| slider.text("Max bounces"))
+            numeric_wheel::slider(ui, &mut self.lighting.bounces, 1..=8, 1.0, "Max bounces", |slider| slider)
                 .on_hover_text("Bounces for the still viewport and PNG. 1 lights the visible surface. Higher values add indirect light.");
         }
         ui.separator();
@@ -1313,34 +1416,39 @@ impl App {
         let cpu_viewport = self.uses_cpu_viewport();
         if cpu_viewport {
             ui.add_enabled_ui(!self.diagnostic, |ui| {
-                numeric_wheel::drag(ui, &mut self.still_samples, 1..=noise_sampling::MAX_SAMPLES, 1.0,
+                numeric_wheel::drag(ui, &mut self.still_samples, 1..=MAX_SAMPLES, 1.0,
                     |field| field.prefix("Samples "));
             });
-            ui.small("Noise Threshold, Intelligent ray sampling and Denoise viewport require GPU rendering.");
+            ui.small("Intelligent ray sampling and Denoise viewport require GPU rendering.");
         } else {
             ui.add_enabled_ui(!self.diagnostic && !self.section_active(), |ui| {
-                Self::noise_controls(ui, "viewport_noise", &mut self.output.viewport_noise, &mut self.still_samples);
-                ui.add_enabled(!self.output.viewport_noise.enabled, egui::Checkbox::new(
-                    &mut self.output.intelligent_sampling, "Intelligent ray sampling",
-                )).on_hover_text("Redistributes rays during still refinement. Available when Noise Threshold is off.");
+                numeric_wheel::drag(ui, &mut self.still_samples, 1..=MAX_SAMPLES, 1.0,
+                    |field| field.prefix("Samples "));
+                ui.checkbox(&mut self.output.intelligent_sampling, "Intelligent ray sampling")
+                    .on_hover_text("Redistributes rays during still refinement.");
                 denoise::selector(ui, "Denoise viewport", &mut self.output.viewport_denoise);
                 ui.add_enabled_ui(self.output.viewport_denoise.is_some(), |ui| {
-                    numeric_wheel::slider(ui, &mut self.output.viewport_denoise_interval, 1..=512, 1.0,
-                        |slider| slider.text("Denoise Interval").suffix(" spp").step_by(1.0).drag_value_speed(1.0).smart_aim(false))
+                    numeric_wheel::slider(ui, &mut self.output.viewport_denoise_interval, 1..=512, 1.0, "Denoise Interval",
+                        |slider| slider.suffix(" spp").step_by(1.0).drag_value_speed(1.0).smart_aim(false))
                         .on_hover_text("Filters the first sample, then at fixed multiples of this interval, and at the final sample.");
                 });
             });
         }
         egui::CollapsingHeader::new("Navigation").default_open(true).show(ui, |ui| {
             if cpu_viewport {
-                ui.small("CPU navigation uses automatic resolution and one sample per frame.");
+                // The CPU always adapts its moving resolution (at full size it would take seconds
+                // per frame) and renders one sample per frame; only the budget is shared.
+                numeric_wheel::slider(ui, &mut self.adaptive_viewport.budget_ms, 8..=66, 1.0, "Pass budget",
+                    |slider| slider.suffix(" ms"))
+                    .on_hover_text("Target time for a moving frame. Higher values give a sharper image while moving.");
+                ui.small("On the CPU, adaptive resolution is always on, with one sample per frame.");
                 return;
             }
             let adaptive = &mut self.adaptive_viewport;
             let toggled = ui.checkbox(&mut adaptive.enabled, "Adaptive resolution").changed();
             let budget_changed = ui.add_enabled_ui(adaptive.enabled, |ui| {
-                numeric_wheel::slider(ui, &mut adaptive.budget_ms, 8..=66, 1.0,
-                    |slider| slider.text("Pass budget").suffix(" ms"))
+                numeric_wheel::slider(ui, &mut adaptive.budget_ms, 8..=66, 1.0, "Pass budget",
+                    |slider| slider.suffix(" ms"))
                     .on_hover_text("Target time for a complete navigation preview. The visor starts at quarter resolution per axis.").changed()
             }).inner;
             if toggled || budget_changed { adaptive.restart(); }
@@ -1351,7 +1459,7 @@ impl App {
             });
             if self.lighting.path_traced {
                 ui.add_enabled_ui(self.path_traced_preview(), |ui| {
-                    numeric_wheel::slider(ui, &mut self.moving_bounces, 1..=8, 1.0, |slider| slider.text("Moving bounces"))
+                    numeric_wheel::slider(ui, &mut self.moving_bounces, 1..=8, 1.0, "Moving bounces", |slider| slider)
                         .on_hover_text("Bounces while moving or looking around. Higher values can slow navigation.");
                 });
             }
@@ -1360,28 +1468,6 @@ impl App {
         let pose = self.navigation_ui(ui);
         self.viewport_diagnostics_ui(ui);
         pose
-    }
-
-    fn noise_controls(ui: &mut egui::Ui, id: &'static str, settings: &mut noise_sampling::Settings, max_samples: &mut u32) {
-        egui::Grid::new(id).show(ui, |ui| {
-            ui.checkbox(&mut settings.enabled, "Noise Threshold")
-                .on_hover_text("Stop sampling pixels when their estimated noise falls below the threshold.");
-            ui.add_enabled_ui(settings.enabled, |ui| {
-                numeric_wheel::drag(ui, &mut settings.threshold, 0.0..=1.0, 0.001,
-                    |field| field.speed(0.001).fixed_decimals(4))
-                    .on_hover_text("Lower values refine the image longer. 0 chooses a threshold based on Max Samples.");
-            });
-            ui.end_row();
-            ui.label(if settings.enabled { "Max Samples" } else { "Samples" });
-            numeric_wheel::drag(ui, max_samples, 1..=noise_sampling::MAX_SAMPLES, 1.0, |field| field);
-            ui.end_row();
-            if settings.enabled {
-                ui.label("Min Samples");
-                numeric_wheel::drag(ui, &mut settings.min_samples, 0..=*max_samples, 1.0, |field| field)
-                    .on_hover_text("Minimum samples before the convergence check. 0 chooses a value based on Noise Threshold.");
-                ui.end_row();
-            }
-        });
     }
 
     fn viewport_diagnostics_ui(&self, ui: &mut egui::Ui) {
@@ -1415,20 +1501,14 @@ impl App {
             }
         }
         if self.path_traced_preview() || self.ray_traced_ao_preview() || self.environment_texture().is_some()
-            || self.output.viewport_denoise.is_some() || self.output.viewport_noise.enabled
+            || self.output.viewport_denoise.is_some()
         {
             let target = self.still_sample_target();
             let samples = if self.gpu_progress.ready { self.gpu_progress.samples.min(target) } else { 0 };
             ui.small(format!("Completed: {samples} / {target} passes"))
-                .on_hover_text("A pass can trace different numbers of rays per pixel with Noise Threshold or Intelligent ray sampling.");
+                .on_hover_text("A pass can trace different numbers of rays per pixel with Intelligent ray sampling.");
         }
         if let Some(renderer) = &self.renderer {
-            if let Some(remaining) = renderer.viewport.noise_remaining {
-                if remaining == 0 { ui.small("Noise threshold reached"); }
-                else if let Some(tiles) = &renderer.viewport.noise_tiles {
-                    ui.small(format!("{remaining} active pixels in {} tiles", tiles.len()));
-                }
-            }
             if self.output.intelligent_sampling && self.still_sample_target() >= 3 {
                 if let Some(status) = renderer.viewport.intelligent_sampling.status(self.output.viewport_denoise.is_some()) { ui.small(status); }
             }
@@ -1591,14 +1671,6 @@ impl App {
         ui.separator(); ui.heading("Navigation");
         let fractal = self.fractal;
         let (reset_framing, pose) = self.edit_navigation(|view| {
-            let mut roll_degrees = view.roll.to_degrees();
-            precision_slider(ui, &mut roll_degrees, -180.0..=180.0, "Camera roll", false, true);
-            if roll_degrees != view.roll.to_degrees() { view.set_roll(roll_degrees.to_radians()); }
-            if ui.button("Reset rotation").clicked() {
-                view.yaw = 0.0;
-                view.pitch = 0.0;
-                view.set_roll(0.0);
-            }
             precision_slider(ui, &mut view.speed, 0.001..=100.0, "Speed", true, false);
             let reset = ui.button("Reset framing")
                 .on_hover_text("Frame the selected fractal from its starting camera position.").clicked();
@@ -1847,7 +1919,7 @@ impl App {
         let environment_style = if a.environment == HDRI_ENVIRONMENT && !have_hdr { 0 } else { a.environment };
         uniforms[PATH_UNIFORM_OFFSET..PATH_UNIFORM_OFFSET + 6].copy_from_slice(&[
             flag(a.path_traced), environment_style as f32, a.environment_rotation.to_radians(),
-            a.bounces as f32, flag(a.show_environment), 0.0,
+            a.bounces as f32, flag(a.show_environment), 1.0 - a.environment_saturation.clamp(0.0, 1.0),
         ]);
         if self.material == DIFFUSE_GRAY_MATERIAL {
             // IOR 1 with zero specular, coat and emission gives a Lambertian surface.
@@ -2093,7 +2165,7 @@ impl App {
         if self.camera.roll == 0.0 { self.camera.look_roll = 0.0; }
         // Reuse the old stationary sample count. A disabled legacy toggle used the default in path-traced mode.
         let samples = v.get(34).copied().unwrap_or(DEFAULT_VIEWPORT_SAMPLES as f32) as u32;
-        self.still_samples = if v.get(20) != Some(&0.0) && (1..=noise_sampling::MAX_SAMPLES).contains(&samples) {
+        self.still_samples = if v.get(20) != Some(&0.0) && (1..=MAX_SAMPLES).contains(&samples) {
             samples
         } else {
             DEFAULT_VIEWPORT_SAMPLES
@@ -2195,7 +2267,7 @@ impl ApplicationHandler<startup::Event> for App {
                 }
                 WindowEvent::MouseInput { state, button: MouseButton::Middle, .. } => {
                     let handled = match state {
-                        ElementState::Pressed if !self.about.open && !self.looking => {
+                        ElementState::Pressed if !self.input_blocked() && !self.looking => {
                             self.graph_workspace.begin_canvas_grab(window, &self.egui_ctx)
                         }
                         ElementState::Released => self.graph_workspace.end_pan_grab(window),
@@ -2220,7 +2292,7 @@ impl ApplicationHandler<startup::Event> for App {
         let mut text_history_shortcut = false;
         if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &event {
             let modifiers = self.modifiers;
-            if !self.about.open && modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key()
+            if !self.input_blocked() && modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key()
                 && matches!(key.physical_key, PhysicalKey::Code(KeyCode::KeyZ | KeyCode::KeyY))
             {
                 if !text_edit_is_focused(&self.egui_ctx) {
@@ -2278,14 +2350,23 @@ impl ApplicationHandler<startup::Event> for App {
                 return;
             }
             let viewport_mouse = graph_pointer && matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
-            if ((response.consumed && !viewport_mouse) || self.about.open) && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
+            if ((response.consumed && !viewport_mouse) || self.input_blocked()) && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
                 if let WindowEvent::KeyboardInput { ref event, .. } = event { if event.state == ElementState::Released { if let PhysicalKey::Code(key) = event.physical_key { self.keys.remove(&key); } } }
                 if matches!(event, WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. }) { self.looking = false; }
                 return;
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.confirm_close() {
+                    if let Some(job) = &self.render_job {
+                        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    event_loop.exit();
+                } else if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
@@ -2339,6 +2420,7 @@ impl ApplicationHandler<startup::Event> for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let delta = match delta { MouseScrollDelta::LineDelta(_, y) => y, MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 100.0 };
                 self.camera.speed = (self.camera.speed * (delta * 0.2).exp()).clamp(0.001, 100.0);
+                self.speed_shown = Some(Instant::now());
                 if let Some(window) = &self.window { window.request_redraw(); }
             }
             WindowEvent::CursorLeft { .. } => {
@@ -2356,14 +2438,13 @@ impl ApplicationHandler<startup::Event> for App {
             }
             WindowEvent::RedrawRequested => {
                 // Take finished CPU frames first: the early return below must not delay them.
-                self.cpu_viewport.poll(&self.egui_ctx);
+                self.cpu_viewport.poll(&self.egui_ctx, self.adaptive_viewport.budget_ms);
                 if let Some(renderer) = &mut self.renderer {
                     if let Some(Some(stats)) = renderer.viewport.poll_viewport_work() {
                         self.adaptive_viewport.observe(stats);
                     }
                     if renderer.viewport.viewport_in_flight.is_some() { renderer.viewport.poll_redraw = true; return; }
                     renderer.viewport.poll_redraw = false;
-                    renderer.viewport.poll_noise_sampling();
                     renderer.viewport.poll_viewport_denoise();
                 }
                 if let Some(job) = &mut self.render_job {
@@ -2412,6 +2493,13 @@ impl ApplicationHandler<startup::Event> for App {
                     self.ui(ctx);
                     self.update_render_frame(ctx);
                 });
+                if self.exit_requested {
+                    if let Some(job) = &self.render_job {
+                        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    event_loop.exit();
+                    return;
+                }
                 // Preset loading can replace the render graph during this UI pass.
                 let cpu_viewport = self.uses_cpu_viewport();
                 let was_preparing = self.graph_workspace.is_preparing_render();
@@ -2489,18 +2577,13 @@ impl ApplicationHandler<startup::Event> for App {
                         [min.x, min.y, max.x, max.y]
                     });
                 scene.push(flag(render_region.is_some()));
+                // The sample target is not part of the scene: raising it continues the accumulated
+                // image instead of restarting it, and lowering it below the samples done just stops.
                 let target = self.still_sample_target();
-                scene.push(target as f32);
+                self.gpu_progress.continue_to(target);
                 let denoise_viewport = if viewport_visible && render_region.is_none() && !self.diagnostic && !self.section_active() { self.output.viewport_denoise } else { None };
                 scene.push(match denoise_viewport { None => 0.0, Some(denoise::Backend::Cpu) => 1.0, Some(denoise::Backend::Gpu) => 2.0 });
-                let viewport_noise = self.output.viewport_noise;
-                let noise_plan = if viewport_visible && render_region.is_none() && !self.diagnostic && !self.section_active() {
-                    viewport_noise.plan(target).filter(|_| self.renderer.as_mut().is_some_and(|renderer| {
-                        renderer.viewport.prepare_noise_sampling(denoise_viewport.is_some(), { let window = window.clone(); move || window.request_redraw() })
-                    }))
-                } else { None };
-                scene.extend([flag(noise_plan.is_some()), viewport_noise.threshold, viewport_noise.min_samples as f32]);
-                let wants_guiding = viewport_visible && render_region.is_none() && self.output.intelligent_sampling && !viewport_noise.enabled
+                let wants_guiding = viewport_visible && render_region.is_none() && self.output.intelligent_sampling
                     && target >= 3 && !self.diagnostic && !self.section_active();
                 let intelligent_sampling = wants_guiding && self.renderer.as_mut().is_some_and(|renderer| {
                     let wake_window = window.clone();
@@ -2523,7 +2606,11 @@ impl ApplicationHandler<startup::Event> for App {
                     let accelerating = [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD, KeyCode::KeyQ, KeyCode::KeyE]
                         .into_iter().any(|key| self.keys.contains(&key));
                     let coasting = moving && !accelerating && !self.looking && !editing;
-                    self.update_cpu_viewport(window.clone(), interacting, coasting, output.pixels_per_point);
+                    // A PNG render keeps the CPU to itself: the viewport holds its last image
+                    // (also when the window is resized) and catches up when the render ends.
+                    if self.render_job.is_none() {
+                        self.update_cpu_viewport(window.clone(), interacting, coasting, output.pixels_per_point);
+                    }
                 } else {
                     self.cpu_viewport.clear();
                 }
@@ -2540,12 +2627,6 @@ impl ApplicationHandler<startup::Event> for App {
                 if reset {
                     self.last_scene = scene;
                     self.gpu_progress.reset();
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.viewport.noise_pending = None;
-                        renderer.viewport.noise_remaining = None;
-                        renderer.viewport.noise_tiles = None;
-                        if !viewport_noise.enabled { renderer.viewport.noise_buffers = None; }
-                    }
                 }
                 let progressing = self.gpu_progress.schedule(
                     viewport_visible && !preparing_render && !interacting, Instant::now(),
@@ -2573,10 +2654,6 @@ impl ApplicationHandler<startup::Event> for App {
                     }
                 }
                 let composite_progress = progressing && white_balance_point.is_none() && (capture_slot.is_none() || self.gpu_progress.samples > 0);
-                let target = if self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.noise_remaining == Some(0)) {
-                    self.gpu_progress.samples
-                } else { target };
-                let awaiting_noise = self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.noise_pending.is_some());
                 let awaiting_denoise = self.renderer.as_ref().is_some_and(|renderer| {
                     renderer.viewport.viewport_denoise.awaiting_first_preview()
                         || (self.gpu_progress.tile == 0 && renderer.viewport.viewport_denoise.snapshot_pending(
@@ -2584,7 +2661,7 @@ impl ApplicationHandler<startup::Event> for App {
                 });
                 // Keep a complete checkpoint until OIDN can take its snapshot.
                 let advance = composite_progress && capture_slot.is_none() && self.gpu_progress.samples < target
-                    && !awaiting_denoise && !awaiting_noise && !pause_refinement;
+                    && !awaiting_denoise && !pause_refinement;
                 let hold_preview = preparing_render && capture_slot.is_none() && white_balance_point.is_none()
                     && self.renderer.as_ref().is_some_and(|renderer| renderer.viewport.preview_dimensions.is_some());
                 let progress = composite_progress.then_some(self.gpu_progress.samples).or(hold_preview.then_some(0));
@@ -2619,12 +2696,10 @@ impl ApplicationHandler<startup::Event> for App {
                 if preview_work.is_some() {
                     data[18] = (self.quality * 1.25).min(4.0).max(self.quality);
                 }
-                let active_tiles = self.renderer.as_ref().and_then(|renderer| renderer.viewport.noise_tiles.as_ref())
-                    .filter(|_| noise_plan.is_some());
                 let [_, _, region_width, region_height] = gpu_render::region_pixels(render_region, render_size);
-                let [columns, rows] = noise_sampling::viewport_tile_grid([region_width, region_height]);
-                let tile_count = active_tiles.map_or(columns * rows, noise_sampling::ActiveTiles::len);
-                let refine_tiles = advance.then(|| self.gpu_progress.next_tiles(tile_count, active_tiles, frame_interval));
+                let [columns, rows] = gpu_render::viewport_tile_grid([region_width, region_height]);
+                let tile_count = columns * rows;
+                let refine_tiles = advance.then(|| self.gpu_progress.next_tiles(tile_count, frame_interval));
                 let next_tile = refine_tiles.as_ref().map_or(tile_count, |tiles| tiles.end);
                 let pass_started = advance.then(Instant::now);
                 let hold_gpu_image = cpu_viewport && self.graph_workspace.viewport.is_some() && !self.cpu_viewport.has_image();
@@ -2637,7 +2712,6 @@ impl ApplicationHandler<startup::Event> for App {
                         renderer.viewport.set_environment(environment.as_ref());
                     }
                     renderer.viewport.intelligent_sampling.enabled = intelligent_sampling;
-                    renderer.viewport.noise_plan = noise_plan;
                     renderer.viewport.viewport_denoise.configure(denoise_viewport, reset);
                     let ready_to_present = renderer.viewport.viewport_denoise.ready_to_present();
                     let capture = renderer.render(data, progress, advance, refine_tiles, render_size, output, &ctx,
@@ -2694,12 +2768,12 @@ impl ApplicationHandler<startup::Event> for App {
                         let denoiser = &renderer.viewport.viewport_denoise;
                         let final_image = denoise_viewport.is_none() || denoiser.error.is_some()
                             || denoiser.presented.as_ref().is_some_and(|frame| frame.samples == target);
-                        if final_image && renderer.viewport.noise_pending.is_none() {
+                        if final_image {
                             self.gpu_progress.finish(&renderer.viewport.queue);
                         }
                     }
                 }
-                if moving || advance || awaiting_noise || (self.adaptive_viewport.enabled && interacting) { window.request_redraw(); }
+                if moving || advance || (self.adaptive_viewport.enabled && interacting) { window.request_redraw(); }
                 if let Some(id) = loading_preset
                     && self.graph_workspace.loading_preset == Some(id)
                 {
@@ -2839,7 +2913,6 @@ mod tests {
                         && renderer.viewport.hide_viewport
                         && renderer.viewport.viewport_pipelines().is_none()
                         && renderer.viewport.viewport_in_flight.is_none()
-                        && renderer.viewport.noise_plan.is_none()
                         && !renderer.viewport.intelligent_sampling.enabled
                         && renderer.viewport.viewport_denoise.active_snapshot().is_none();
                     event_loop.exit();
@@ -2891,44 +2964,6 @@ mod tests {
     }
 
     #[test]
-    fn render_noise_checkbox_fits_its_clip_when_hovered() {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
-        let render = |ctx: &egui::Context, app: &mut super::App, pointer: Option<egui::Pos2>| {
-            ctx.run(egui::RawInput {
-                screen_rect: Some(screen),
-                events: pointer.into_iter().map(egui::Event::PointerMoved).collect(),
-                ..Default::default()
-            }, |ctx| app.ui(ctx))
-        };
-        let labels = |frame: &egui::FullOutput| {
-            frame.shapes.iter().filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Noise Threshold" => Some(text.visual_bounding_rect()),
-                _ => None,
-            }).collect::<Vec<_>>()
-        };
-        let checkbox = |frame: &egui::FullOutput, label: egui::Rect| {
-            frame.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect) if (0.0..=8.0).contains(&(label.left() - rect.rect.right()))
-                    && (rect.rect.center().y - label.center().y).abs() < 3.0
-                    && (12.0..=21.0).contains(&rect.rect.width()) =>
-                    Some((shape.shape.visual_bounding_rect(), shape.clip_rect)),
-                _ => None,
-            }).expect("noise checkbox")
-        };
-        for index in 0..2 {
-            let mut app = super::App::default();
-            let ctx = egui::Context::default();
-            let idle = open_render_controls(&mut app, &ctx, screen);
-            let label = labels(&idle)[index];
-            let (idle_square, _) = checkbox(&idle, label);
-            let hovered = render(&ctx, &mut app, Some(label.center()));
-            let (square, clip) = checkbox(&hovered, labels(&hovered)[index]);
-            assert!(square.width() > idle_square.width(), "checkbox {index} stayed at {square:?} from {idle_square:?}");
-            assert!(clip.contains_rect(square), "checkbox {square:?} is clipped by {clip:?}");
-        }
-    }
-
-    #[test]
     fn aperture_shape_round_trips_and_legacy_presets_keep_a_circular_aperture() {
         let mut app = super::App::default();
         app.fractal = super::Fractal::FourBranch;
@@ -2953,7 +2988,7 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1120.0, 1300.0));
         let frame = open_render_controls(&mut app, &ctx, screen);
-        for label in ["Noise Threshold", "Intelligent ray sampling", "Denoise Interval", "Moving bounces", "Max bounces"] {
+        for label in ["Intelligent ray sampling", "Denoise Interval", "Moving bounces", "Max bounces"] {
             let (bounds, clip) = frame.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => Some((text.visual_bounding_rect(), shape.clip_rect)),
                 _ => None,

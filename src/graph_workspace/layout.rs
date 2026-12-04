@@ -124,19 +124,56 @@ pub(super) fn edit(layout: &mut Layout, action: &AreaEdit) -> bool {
             _ => false,
         },
         Layout::Split { first, second, .. } => {
+            // Join with sibling: the area the command comes from takes the space of its sibling.
+            // A sibling split into several areas is left alone, so they are not lost at once.
             if let AreaEdit::Close(id) = *action {
-                if matches!(&**first, Layout::Area(area) if area.id == id) {
-                    *layout = (**second).clone();
-                    return true;
-                }
-                if matches!(&**second, Layout::Area(area) if area.id == id) {
-                    *layout = (**first).clone();
+                let is = |layout: &Layout| matches!(layout, Layout::Area(area) if area.id == id);
+                let single = |layout: &Layout| matches!(layout, Layout::Area(_));
+                if is(first) || is(second) {
+                    if !(single(first) && single(second)) {
+                        return false;
+                    }
+                    *layout = if is(first) { (**first).clone() } else { (**second).clone() };
                     return true;
                 }
             }
             edit(first, action) || edit(second, action)
         }
     }
+}
+
+/// Whether the area can join with its sibling: true when the sibling is a single area, false
+/// when it is split into several, None when the area has no sibling.
+pub(super) fn can_join(layout: &Layout, target: Id) -> Option<bool> {
+    match layout {
+        Layout::Area(_) => None,
+        Layout::Split { first, second, .. } => {
+            let is = |layout: &Layout| matches!(layout, Layout::Area(area) if area.id == target);
+            if is(first) {
+                Some(matches!(&**second, Layout::Area(_)))
+            } else if is(second) {
+                Some(matches!(&**first, Layout::Area(_)))
+            } else {
+                can_join(first, target).or_else(|| can_join(second, target))
+            }
+        }
+    }
+}
+
+/// `can_join` for every area of the layout.
+pub(super) fn join_states(layout: &Layout) -> Vec<(Id, Option<bool>)> {
+    fn walk(node: &Layout, root: &Layout, out: &mut Vec<(Id, Option<bool>)>) {
+        match node {
+            Layout::Area(area) => out.push((area.id, can_join(root, area.id))),
+            Layout::Split { first, second, .. } => {
+                walk(first, root, out);
+                walk(second, root, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(layout, layout, &mut out);
+    out
 }
 
 pub(super) fn uses_viewport(layout: &Layout) -> bool {
@@ -151,7 +188,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_and_join_keep_the_sibling_and_independent_area_ids() {
+    fn split_and_join_keep_the_joining_area_and_independent_area_ids() {
         let area = Area::new(EditorKind::NodeEditor);
         let id = area.id;
         let mut layout = Layout::Area(area);
@@ -169,11 +206,21 @@ mod tests {
             &mut layout,
             &AreaEdit::Change(sibling, EditorKind::Evaluation)
         ));
+        assert_eq!(can_join(&layout, id), Some(true));
+        // The sibling splits again: joining with two areas at once is refused.
+        assert!(edit(&mut layout, &AreaEdit::Split(sibling, SplitAxis::Vertical)));
+        assert_eq!(can_join(&layout, id), Some(false));
+        assert!(!edit(&mut layout, &AreaEdit::Close(id)));
+        let Layout::Split { second, .. } = &layout else { panic!() };
+        let Layout::Split { second: lowest, .. } = &**second else { panic!() };
+        let lowest = first_id(lowest);
+        assert!(edit(&mut layout, &AreaEdit::Close(sibling)));
+        assert!(find(&layout, lowest).is_none());
+        // The area that asked to join stays, with its own editor.
         assert!(edit(&mut layout, &AreaEdit::Close(id)));
-        assert_eq!(
-            find(&layout, sibling).unwrap().editor,
-            EditorKind::Evaluation
-        );
-        assert!(!edit(&mut layout, &AreaEdit::Close(sibling)));
+        assert_eq!(find(&layout, id).unwrap().editor, EditorKind::NodeEditor);
+        assert!(find(&layout, sibling).is_none());
+        assert_eq!(can_join(&layout, id), None);
+        assert!(!edit(&mut layout, &AreaEdit::Close(id)));
     }
 }

@@ -112,9 +112,16 @@ fn environment_radiance(direction: vec3<f32>, style: u32, tint: vec3<f32>, rotat
     return tint * (0.18 * fill + 4.0 * key * key_lobe + 0.9 * fill * fill_lobe + 2.0 * rim * rim_lobe);
 }
 
+// The Saturation of Environment Lighting: `path_display.y` holds 1 - saturation, so 0 (the value
+// every other path writes) leaves the light unchanged. Mixing towards the luminance keeps it.
+fn lighting_saturation(color: vec3<f32>) -> vec3<f32> {
+    let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return mix(color, vec3<f32>(luma), clamp(camera.path_display.y, 0.0, 1.0));
+}
+
 fn world_radiance(direction: vec3<f32>) -> vec3<f32> {
-    return environment_radiance(direction, u32(camera.path_settings.y),
-        camera.environment_and_light_radius.rgb, camera.path_settings.z, panorama);
+    return lighting_saturation(environment_radiance(direction, u32(camera.path_settings.y),
+        camera.environment_and_light_radius.rgb, camera.path_settings.z, panorama));
 }
 
 fn camera_background(background: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
@@ -125,7 +132,9 @@ fn camera_background(background: vec3<f32>, direction: vec3<f32>) -> vec3<f32> {
             * exp2(camera.display.x);
     }
     if ((camera.path_settings.x > 0.5 || u32(camera.path_settings.y) == 10u) && camera.path_display.x > 0.5) {
-        return world_radiance(direction) * exp2(camera.display.x);
+        // The visible environment keeps its colour; Saturation only changes the light.
+        return environment_radiance(direction, u32(camera.path_settings.y),
+            camera.environment_and_light_radius.rgb, camera.path_settings.z, panorama) * exp2(camera.display.x);
     }
     return background;
 }

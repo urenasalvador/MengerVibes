@@ -357,12 +357,8 @@ fn ao_radius_at(travel: f32) -> f32 {
     return camera.appearance.w * max(travel, 0.0) / 3.2;
 }
 
-fn ray_traced_occlusion(point: vec3<f32>, n: vec3<f32>, iterations: f32, side: f32, camera_distance: f32, ray: vec3<f32>) -> f32 {
-    let radius = ao_radius_at(camera_distance);
-    let hit_tolerance = max(0.00008, camera_distance * 0.00008) * distance_factor(camera_distance)
-        / clamp(camera.display.z, 0.5, 8.0);
-    let bias = min(2.0 * hit_tolerance, radius * 0.125);
-    let origin = point + n * bias;
+// Occlusion along one AO ray: 1 for a blocker close to the surface, fading to 0 at the radius.
+fn ao_ray_occlusion(origin: vec3<f32>, ray: vec3<f32>, iterations: f32, side: f32, bias: f32, radius: f32) -> f32 {
     var distance = bias;
     var hit_distance = radius;
     if (side == 0.0) {
@@ -376,19 +372,41 @@ fn ray_traced_occlusion(point: vec3<f32>, n: vec3<f32>, iterations: f32, side: f
             }
         }
     } else {
+        // A ray that runs out of steps before the radius is crawling along nearby geometry, as in
+        // an inner corner: it counts as blocked where it stopped, not as free.
+        var reached = false;
         for (var i = 0; i < 64; i++) {
-            if (distance >= radius) { break; }
+            if (distance >= radius) { reached = true; break; }
             let step = side * distance_estimate(origin + ray * distance, iterations);
             if (step <= bias * 0.25) {
                 hit_distance = distance;
+                reached = true;
                 break;
             }
             distance += step * 0.8;
         }
+        if (!reached) { hit_distance = min(distance, radius); }
     }
     // Let nearby blockers contribute fully, then soften the edge of the AO radius.
-    let occlusion = 1.0 - smoothstep(0.5 * radius, radius, hit_distance);
-    return max(0.05, 1.0 - camera.appearance.z * occlusion);
+    return 1.0 - smoothstep(0.5 * radius, radius, hit_distance);
+}
+
+// Four AO rays per sample, one in each quadrant of the sample square. Their mean occlusion goes
+// through `1 - strength x occlusion` clamped to [0, 1] per sample: Strength above 1 still darkens,
+// and the ambient term is never negative, so it cannot take light away from the sun.
+fn ray_traced_occlusion(point: vec3<f32>, n: vec3<f32>, iterations: f32, side: f32, camera_distance: f32, sample: vec2<f32>) -> f32 {
+    let radius = ao_radius_at(camera_distance);
+    let hit_tolerance = max(0.00008, camera_distance * 0.00008) * distance_factor(camera_distance)
+        / clamp(camera.display.z, 0.5, 8.0);
+    let bias = min(2.0 * hit_tolerance, radius * 0.125);
+    let origin = point + n * bias;
+    var occlusion = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let quadrant = vec2<f32>(f32(k & 1u), f32(k >> 1u));
+        let ray = ambient_ray(n, (sample + quadrant) * 0.5);
+        occlusion += 0.25 * ao_ray_occlusion(origin, ray, iterations, side, bias, radius);
+    }
+    return clamp(1.0 - camera.appearance.z * occlusion, 0.0, 1.0);
 }
 fn focal_scale() -> f32 {
     return select(1.8, camera.lens.x, camera.lens.x > 0.0);
@@ -482,7 +500,7 @@ fn shade_surface(point: vec3<f32>, n: vec3<f32>, view: vec3<f32>, iterations: f3
         }
         if (u32(camera.path_settings.y) == 10u) {
             // Four fixed taps of an HDRI light up isolated pixels at a small sun.
-            ambient_radiance = camera.environment_and_light_radius.rgb * panorama_irradiance_at(n);
+            ambient_radiance = lighting_saturation(camera.environment_and_light_radius.rgb * panorama_irradiance_at(n));
         }
         var visibility = 1.0;
         let radius = ao_radius_at(travel);
@@ -499,16 +517,20 @@ fn shade_surface(point: vec3<f32>, n: vec3<f32>, view: vec3<f32>, iterations: f3
         if (use_panorama) {
             ambient_radiance = ambient_radiance * panorama_irradiance_at(n);
         }
+        ambient_radiance = lighting_saturation(ambient_radiance);
         var visibility = 1.0;
         if (camera.appearance.y > 0.5 && camera.appearance.z > 0.0 && camera.appearance.w > 0.0) {
-            if (side != 0.0) {
+            // One AO ray per sample, moving frames included: it converges without the bands the
+            // probes draw on fractals with an inexact distance. The probes remain only where a
+            // pass has no AO sample.
+            let trace_ao = occlusion_sample.x >= 0.0;
+            if (trace_ao) {
+                visibility = ray_traced_occlusion(point, n, iterations, side, travel, occlusion_sample);
+            } else if (side != 0.0) {
                 visibility = probe_visibility(point, n, iterations, side, ao_radius_at(travel));
-            } else if (occlusion_sample.x >= 0.0) {
-                // Only the Mandelbulb interior has no distance estimate to probe.
-                visibility = ray_traced_occlusion(point, n, iterations, side, travel, ambient_ray(n, occlusion_sample));
             }
         }
-        let direct_visibility = select(visibility, 1.0, use_panorama);
+        let direct_visibility = select(clamp(visibility, 0.05, 1.0), 1.0, use_panorama);
         color = appearance(point, n, view, iterations, side, travel, light_sample, material,
             ambient_radiance * visibility, direct_visibility, false) + material_emission(n, view);
     }
@@ -711,11 +733,11 @@ fn viewport_sample_range(in: VertexOut, first_index: f32, count: u32, progressiv
         let offset = primary_offset(position, index, camera.four_branch_twist.w);
         var ao_sample = vec2<f32>(-1.0);
         var light_sample = vec2<f32>(-1.0);
+        // AO rays in every frame, moving ones included, so the AO has the same strength while
+        // moving and after the image refines.
+        ao_sample = ao_ray_sample(position, index);
         if (progressive || count > 1u) {
-            ao_sample = ao_ray_sample(position, index);
             light_sample = light_ray_sample(position, index);
-        } else if (camera.path_settings.x < 0.5 && u32(camera.path_settings.y) == 10u) {
-            ao_sample = ao_ray_sample(position, index);
         }
         let sample_color = trace(viewport_uv(in.uv + pixel * offset), sample_lens(position, index), false,
             ao_sample, light_sample, path_pixel_seed(position, index), &guide);
