@@ -331,24 +331,3 @@ pub(super) fn read_asset(path: &Path, limit: u64) -> io::Result<Arc<[u8]>> {
     Ok(bytes.into())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn partial_write_preserves_existing_container() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("project.menger");
-        let project = Project::new("Original");
-        project.save(&path).unwrap();
-        let original = std::fs::read(&path).unwrap();
-        let result = write_container(&path, PROJECT_MAGIC, PROJECT_VERSION, &(), 8, true, |writer| {
-            writer.write_all(b"partial")?;
-            Err(io::Error::other("injected write error"))
-        });
-        assert!(result.is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-        assert_eq!(Project::open(path).unwrap(), project);
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-    }
-}

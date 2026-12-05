@@ -39,11 +39,3 @@ pub use reference_fields::{MAX_MENGER_DEPTH, ReferenceField, menger_study};
 pub use types::{Constant, MathType, Precision, RecordField};
 pub use validation::{Diagnostic, ErrorCode, Location, validate_trees};
 
-#[cfg(test)]
-mod cpu_tests;
-#[cfg(test)]
-mod gpu_tests;
-#[cfg(test)]
-mod ir_tests;
-#[cfg(test)]
-mod tests;

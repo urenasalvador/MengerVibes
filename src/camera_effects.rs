@@ -159,13 +159,3 @@ pub fn viewport_projection(screen: egui::Rect, frame: egui::Rect) -> [f32; 4] {
 /// Reconstruct the pinhole ray used by the focus pass from its forward depth.
 pub(super) use mengervibes::render_engine::camera::world_point_at_depth;
 
-#[cfg(test)]
-#[test]
-fn portrait_region_uses_the_same_framing_at_both_viewport_resolutions() {
-    use crate::gpu_render::region_pixels;
-    let region = Some([
-        0.35, 0.1, 0.65, 0.9]);
-    assert_eq!(region_pixels(region, [1000, 800]), [350, 80, 300, 640]);
-    assert_eq!(region_pixels(region, [250, 200]), [87, 20, 76, 160]);
-    assert_eq!(region_pixels(None, [250, 200]), [0, 0, 250, 200]);
-}

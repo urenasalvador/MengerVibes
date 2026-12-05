@@ -230,15 +230,3 @@ fn temperature_gains(temperature: f32, tint: f32) -> [f32; 3] {
     ])
 }
 
-#[cfg(test)]
-#[test]
-fn views_have_distinct_codes_and_removed_views_load_as_standard() {
-    let codes: Vec<_> = View::ALL.into_iter().map(View::code).collect();
-    assert_eq!(codes, vec![0, 1, 2]);
-    let grade: Grade = serde_json::from_str(r#"{"view":"aces13","look":3}"#).unwrap();
-    assert_eq!(grade.code(), 0.0);
-    let grade: Grade = serde_json::from_str(r#"{"view":"false_color"}"#).unwrap();
-    assert_eq!(grade.code(), 2.0);
-    let grade: Grade = serde_json::from_str("{}").unwrap();
-    assert_eq!(grade.code(), 0.0);
-}

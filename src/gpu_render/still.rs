@@ -76,19 +76,6 @@ pub(crate) struct Pipelines {
 }
 
 impl Pipelines {
-    #[cfg(test)]
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        Self::with_source(device, queue, crate::FRACTAL_SHADER.into())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_source(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        source: Arc<str>,
-    ) -> Self {
-        Self::with_progress(device, queue, source, |_| {})
-    }
 
     pub(crate) fn with_progress(
         device: &wgpu::Device,

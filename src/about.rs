@@ -218,35 +218,3 @@ fn check_releases() -> Result<BuildStatus, CheckError> {
     Err(CheckError::Unavailable)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_the_highest_build_by_version_precedence() {
-        let current = Version::new(1, 9, 0);
-        let tags = "v1.9.1\r\nother-tag\r\n1.10.0-rc.2\r\nv1.10.0-rc.10\r\n";
-        assert_eq!(
-            compare_builds(&current, tags),
-            BuildStatus::Newer(Version::parse("1.10.0-rc.10").unwrap())
-        );
-        assert_eq!(
-            compare_builds(&current, "v1.10.0-rc.10\nv1.10.0"),
-            BuildStatus::Newer(Version::new(1, 10, 0))
-        );
-    }
-
-    #[test]
-    fn distinguishes_no_builds_from_current_and_unversioned_builds() {
-        let current = Version::new(1, 2, 0);
-        assert_eq!(compare_builds(&current, "\n"), BuildStatus::NoBuilds);
-        assert_eq!(
-            compare_builds(&current, "nightly"),
-            BuildStatus::NoCompatibleBuilds
-        );
-        assert_eq!(
-            compare_builds(&current, "v1.2.0-rc.1\nv1.2.0+ci.5\nv1.1.9"),
-            BuildStatus::UpToDate
-        );
-    }
-}

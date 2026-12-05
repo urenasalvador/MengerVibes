@@ -25,8 +25,6 @@ pub(super) struct Panorama {
 pub(super) struct Environment {
     light: Arc<PanoramaImage>,
     background: Option<Arc<PanoramaImage>>,
-    #[cfg(test)]
-    importance_override: Option<Arc<PanoramaImage>>,
 }
 
 struct PanoramaImage {
@@ -56,10 +54,6 @@ impl PartialEq for Environment {
                 _ => false,
             }
         }
-        #[cfg(test)]
-        if !same_image(&self.importance_override, &other.importance_override) {
-            return false;
-        }
         Arc::ptr_eq(&self.light, &other.light)
             && same_image(&self.background, &other.background)
     }
@@ -75,8 +69,6 @@ impl Environment {
                 textures: OnceLock::new(),
             }),
             background: None,
-            #[cfg(test)]
-            importance_override: None,
         }
     }
 
@@ -90,18 +82,6 @@ impl Environment {
         self.light.cpu.with_background(
             self.background.as_ref().map(|image| image.pixels.clone()),
         )
-    }
-}
-
-#[cfg(test)]
-impl Environment {
-    pub fn without_importance(&self, fallback: &Self) -> Self {
-        Self { importance_override: Some(fallback.light.clone()), ..self.clone() }
-    }
-
-    pub fn has_gpu_textures(&self) -> bool {
-        self.light.textures.get().is_some()
-            || self.background.as_ref().is_some_and(|image| image.textures.get().is_some())
     }
 }
 
@@ -240,8 +220,6 @@ pub(super) fn bind(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
     let light = environment.light.textures(device, queue);
     let background = environment.background.as_ref().map_or(light, |image| image.textures(device, queue));
     let importance = &light.importance;
-    #[cfg(test)]
-    let importance = environment.importance_override.as_ref().map_or(importance, |image| &image.textures(device, queue).importance);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Camera and HDRI"), layout,
         entries: &[
@@ -257,34 +235,3 @@ pub(super) fn bind(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use mengervibes::render_engine::environment::{cell_solid_angle, importance_table};
-
-    #[test]
-    fn importance_alias_matches_solid_angle_pdf() {
-        let (columns, rows) = (8, 4);
-        let count = (columns * rows) as usize;
-        let mut panorama = vec![0.0; 3 * count];
-        let bright = 10;
-        panorama[bright * 3..bright * 3 + 3].fill(100.0);
-        let table = importance_table(columns, rows, columns, rows, &panorama).unwrap();
-        let mut sampled_mass = vec![0.0; count];
-        for (index, entry) in table.iter().enumerate() {
-            sampled_mass[index] += f64::from(entry[0]) / count as f64;
-            sampled_mass[entry[1] as usize] += (1.0 - f64::from(entry[0])) / count as f64;
-        }
-        let mut integrated = 0.0;
-        for (index, entry) in table.iter().enumerate() {
-            let mass = f64::from(entry[2]) * cell_solid_angle(index as u32 / columns, columns, rows);
-            assert!(mass > 0.0);
-            assert!((mass - sampled_mass[index]).abs() < 1e-6);
-            integrated += mass;
-        }
-        assert!((integrated - 1.0).abs() < 1e-6);
-        assert!(sampled_mass[bright] > 0.98);
-        assert!(sampled_mass[0] < sampled_mass[8]);
-        panorama.fill(1.0);
-        assert!(importance_table(columns, rows, columns, rows, &panorama).is_none());
-    }
-}

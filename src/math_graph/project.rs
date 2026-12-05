@@ -178,12 +178,33 @@ impl Project {
         self
     }
 
+    /// The trees reachable from `root` through live nodes, with dead nodes
+    /// removed, ready to lower for rendering.
+    pub fn render_trees(&self, root: Id) -> TreeSet {
+        let mut out = TreeSet::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if out.contains_key(&id) {
+                continue;
+            }
+            let Some(tree) = self.trees.get(&id) else { continue };
+            pending.extend(tree.live_dependencies());
+            let kept = tree
+                .without_dead_nodes()
+                .map_or_else(|| Arc::clone(tree), Arc::new);
+            out.insert(id, kept);
+        }
+        out
+    }
+
     pub fn has_same_render_graph(&self, other: &Self) -> bool {
         self.compare_render_graph(other, |_, _| false)
     }
 
     pub fn has_same_render_structure(&self, other: &Self) -> bool {
         self.compare_render_graph(other, |left, right| {
+            let (left, right) = (live_part(left), live_part(right));
+            let (left, right) = (&*left, &*right);
             left.schema_version == right.schema_version
                 && left.interface == right.interface
                 && left.nodes == right.nodes
@@ -247,7 +268,7 @@ impl Project {
             }
             match (self.trees.get(&id), other.trees.get(&id)) {
                 (Some(left), Some(right)) if Arc::ptr_eq(left, right) || equivalent(left, right) => {
-                    pending.extend(left.dependencies());
+                    pending.extend(left.live_dependencies());
                 }
                 (None, None) => {}
                 _ => return false,
@@ -415,6 +436,13 @@ impl Project {
         Err(Error::InvalidDocument(
             "a preset resource is missing or has the wrong kind",
         ))
+    }
+}
+
+fn live_part(tree: &super::NodeTree) -> std::borrow::Cow<'_, super::NodeTree> {
+    match tree.without_dead_nodes() {
+        Some(pruned) => std::borrow::Cow::Owned(pruned),
+        None => std::borrow::Cow::Borrowed(tree),
     }
 }
 

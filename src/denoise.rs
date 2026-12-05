@@ -59,10 +59,6 @@ pub struct Frame {
 }
 
 impl Frame {
-    #[cfg(test)]
-    pub(crate) fn color_pixels(&self) -> &[[f32; 3]] {
-        &self.planes[0]
-    }
 
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let pixels = width as usize * height as usize;
@@ -128,10 +124,6 @@ impl Frame {
         image::RgbaImage::from_raw(self.width, self.height, rgba).ok_or_else(|| "Invalid output dimensions".into())
     }
 
-    #[cfg(test)]
-    pub(super) fn guides(&self) -> [&[[f32; 3]]; 2] {
-        [&self.planes[1], &self.planes[2]]
-    }
 }
 
 #[cfg(windows)]

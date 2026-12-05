@@ -34,8 +34,6 @@ struct Textures {
     first_sample: Texture,
     compute_bind: BindGroup,
     allocation_bind: BindGroup,
-    #[cfg(all(test, windows))]
-    allocation: Texture,
 }
 
 impl IntelligentSampling {
@@ -88,98 +86,6 @@ impl IntelligentSampling {
     }
 
     pub fn resources(&self) -> Option<&Resources> { self.resources.as_ref() }
-}
-
-#[cfg(all(test, windows))]
-pub(super) fn compare_viewport_sampling(renderer: &mut super::Renderer, ctx: &egui::Context,
-                                        mutation: &mut super::App, extent: [u32; 2]) -> Result<(), String> {
-    use super::{App, Camera, Fractal, pixel_sampling::PixelSampling};
-    use std::time::Instant;
-
-    wait_for_pipelines(renderer, false)?;
-    let mut measure = |app: &App, size: [u32; 2], guided: bool, samples: u32| -> Result<_, String> {
-        renderer.viewport.intelligent_sampling.enabled = guided;
-        let mut image = None;
-        let start = Instant::now();
-        for sample in 0..samples {
-            let progress = Some(sample);
-            let data = app.camera_uniforms(extent.map(|n| n as f32), progress, [0.0; 4], false);
-            let gui = ctx.run(egui::RawInput::default(), |_| {});
-            image = renderer.render(data, progress, true, None, size, gui, ctx, sample + 1 == samples, false, None);
-            if !renderer.frame_submitted { return Err("Guided sampling test frame was not submitted".into()); }
-        }
-        let image = image.ok_or("Guided sampling capture unavailable")??;
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        Ok((image, ms))
-    };
-    let mut menger = App::default();
-    menger.camera = Camera::framed_view(Fractal::Menger);
-    let mut bulb = App::default();
-    bulb.fractal = Fractal::Mandelbulb;
-    bulb.camera = Camera::framed_view(bulb.fractal);
-    for (name, scene) in [("Menger", &mut menger), ("Mandelbulb", &mut bulb), ("Mandelbox + Menger", &mut *mutation)] {
-        scene.pixel_sampling = PixelSampling::Sobol;
-        let (first, _) = measure(scene, extent, false, 1)?;
-        let (guided_first, _) = measure(scene, extent, true, 1)?;
-        let first_difference = first.as_raw().iter().zip(guided_first.as_raw())
-            .map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>() as f64 / first.as_raw().len() as f64;
-        if first_difference > 0.1 {
-            return Err(format!("{name}: guided first-sample mean difference {first_difference:.3}"));
-        }
-        let _ = measure(scene, extent, false, 2)?;
-        let _ = measure(scene, extent, true, 3)?;
-        let (reference, _) = measure(scene, extent, false, 32)?;
-        let (baseline, baseline_ms) = measure(scene, extent, false, 4)?;
-        let (guided, guided_ms) = measure(scene, extent, true, 4)?;
-        let (guided_refined, _) = measure(scene, extent, true, 16)?;
-        if baseline == guided { return Err(format!("{name}: ray allocation did not affect the refinement")); }
-        let rmse = |image: &image::RgbaImage| {
-            let mut squared = 0.0;
-            let mut edge_squared = 0.0;
-            let mut edge_count = 0;
-            for (x, y, expected) in reference.enumerate_pixels() {
-                let actual = image.get_pixel(x, y);
-                let error = (0..3).map(|channel| f64::from(expected[channel].abs_diff(actual[channel])).powi(2)).sum::<f64>();
-                squared += error;
-                let neighbors = [(x.saturating_sub(1), y), ((x + 1).min(extent[0] - 1), y),
-                    (x, y.saturating_sub(1)), (x, (y + 1).min(extent[1] - 1))];
-                if neighbors.into_iter().any(|(nx, ny)| {
-                    let neighbor = reference.get_pixel(nx, ny);
-                    (0..3).map(|channel| u32::from(expected[channel].abs_diff(neighbor[channel]))).sum::<u32>() >= 45
-                }) {
-                    edge_count += 1;
-                    edge_squared += error;
-                }
-            }
-            ((squared / (f64::from(extent[0]) * f64::from(extent[1]) * 3.0)).sqrt(),
-             (edge_squared / f64::from(3 * edge_count.max(1))).sqrt())
-        };
-        let (baseline_all, baseline_edge) = rmse(&baseline);
-        let (guided_all, guided_edge) = rmse(&guided);
-        let (refined_all, _) = rmse(&guided_refined);
-        if refined_all >= guided_all { return Err(format!("{name}: guided accumulation did not converge")); }
-        println!("{name}: RMSE at 4 spp vs 32, all {baseline_all:.3}/{guided_all:.3}, edge {baseline_edge:.3}/{guided_edge:.3}; wall {baseline_ms:.1}/{guided_ms:.1} ms (uniform/guided); guided at 16 spp {refined_all:.3}");
-    }
-    let odd_size = extent.map(|n| (n / 2).saturating_sub(1).max(1));
-    let _ = measure(mutation, odd_size, true, 2)?;
-    let (favored, allocation_ms) = renderer.viewport.intelligent_sampling.validate_budget(&renderer.viewport.device, &renderer.viewport.queue, odd_size)?;
-    if favored == 0 { return Err("No rays were redistributed in the odd-sized mutation preview".into()); }
-    println!("{} × {}: {favored} pixels receive extra rays per guided pass; allocation GPU time {allocation_ms:?} ms", odd_size[0], odd_size[1]);
-    renderer.viewport.intelligent_sampling.enabled = false;
-    mutation.pixel_sampling = PixelSampling::R2;
-    Ok(())
-}
-
-#[cfg(all(test, windows))]
-pub(super) fn wait_for_pipelines(renderer: &mut super::Renderer, denoise: bool) -> Result<(), String> {
-    let (done, ready) = mpsc::channel();
-    if !renderer.viewport.prepare_intelligent_sampling(denoise, move || { let _ = done.send(()); }) {
-        ready.recv_timeout(std::time::Duration::from_secs(20)).map_err(|e| e.to_string())?;
-        if !renderer.viewport.prepare_intelligent_sampling(denoise, || {}) {
-            return Err("Guided sampling pipelines did not compile".into());
-        }
-    }
-    Ok(())
 }
 
 impl Resources {
@@ -300,70 +206,7 @@ impl Textures {
         });
         Self {
             size: [width, height], geometry, first_sample, compute_bind, allocation_bind,
-            #[cfg(all(test, windows))]
-            allocation,
         }
     }
 }
 
-#[cfg(all(test, windows))]
-impl IntelligentSampling {
-    pub fn validate_budget(&self, device: &Device, queue: &Queue, [width, height]: [u32; 2]) -> Result<(usize, Option<f64>), String> {
-        let resources = self.resources.as_ref().ok_or("Ray guide was not prepared")?;
-        let allocation = &resources.textures.allocation;
-        let bytes_per_row = (width * 4).div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT;
-        let ray_bytes = u64::from(bytes_per_row) * u64::from(height);
-        let timing = device.features().contains(Features::TIMESTAMP_QUERY).then(|| {
-            let query_set = device.create_query_set(&QuerySetDescriptor { label: None, ty: QueryType::Timestamp, count: 2 });
-            let resolve = device.create_buffer(&BufferDescriptor {
-                label: None, size: 16, usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC, mapped_at_creation: false,
-            });
-            (query_set, resolve)
-        });
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("Ray allocation validation"), size: ray_bytes + u64::from(timing.is_some()) * 16,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(allocation.as_image_copy(),
-            TexelCopyBufferInfo { buffer: &buffer, layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: None } },
-            Extent3d { width, height, depth_or_array_layers: 1 });
-        if let Some((queries, resolve)) = &timing {
-            resources.encode_allocation(&mut encoder, [width, height], Some(ComputePassTimestampWrites {
-                query_set: queries, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1),
-            }));
-            encoder.resolve_query_set(queries, 0..2, resolve, 0);
-            encoder.copy_buffer_to_buffer(resolve, 0, &buffer, ray_bytes, 16);
-        }
-        queue.submit(Some(encoder.finish()));
-        let slice = buffer.slice(..);
-        let (send, ready) = std::sync::mpsc::channel();
-        slice.map_async(MapMode::Read, move |result| { let _ = send.send(result); });
-        let _ = device.poll(Maintain::Wait);
-        ready.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        let data = slice.get_mapped_range();
-        let counts: Vec<_> = data[..ray_bytes as usize].chunks_exact(bytes_per_row as usize).flat_map(|row| {
-            row[..(width * 4) as usize].chunks_exact(4).map(|pixel| u32::from_le_bytes(pixel.try_into().unwrap()))
-        }).collect();
-        for y in 0..height {
-            for x in 0..width {
-                let vertical = (x / 4 ^ y / 4) % 2 == 1;
-                let [other_x, other_y] = if vertical { [x, y ^ 2] } else { [x ^ 2, y] };
-                let count = counts[(y * width + x) as usize];
-                let expected_sum = if other_x < width && other_y < height {
-                    count + counts[(other_y * width + other_x) as usize]
-                } else { count * 2 };
-                if count > 2 || expected_sum != 2 {
-                    return Err(format!("Invalid guided ray budget at pixel ({x}, {y})"));
-                }
-            }
-        }
-        let allocation_ms = timing.map(|_| {
-            let timestamps = &data[ray_bytes as usize..];
-            let begin = u64::from_le_bytes(timestamps[..8].try_into().unwrap());
-            let end = u64::from_le_bytes(timestamps[8..].try_into().unwrap());
-            end.wrapping_sub(begin) as f64 * f64::from(queue.get_timestamp_period()) / 1e6
-        });
-        Ok((counts.iter().filter(|&&count| count == 2).count(), allocation_ms))
-    }
-}

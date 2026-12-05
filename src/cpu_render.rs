@@ -2,13 +2,6 @@
 
 pub(super) use mengervibes::render_engine::cpu::{Device, available_threads, focus, sample_color};
 
-#[cfg(test)]
-use mengervibes::render_engine::{CpuDirect, Request, ViewportEvent, ViewportMode, ViewportRenderer, ViewportRequest, cpu::render};
-#[cfg(test)]
-use std::{sync::atomic::AtomicBool, time::{Duration, Instant}};
-#[cfg(test)]
-use mengervibes::math_graph::Precision;
-
 #[cfg(windows)]
 #[test]
 #[ignore = "Renders an edited graph in the CPU viewport and saves the frames"]

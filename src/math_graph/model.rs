@@ -2,7 +2,7 @@
 
 use super::types::{MathType, Precision};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use uuid::Uuid as Id;
 
@@ -54,6 +54,64 @@ impl NodeTree {
         self.nodes
             .iter()
             .filter_map(|node| node.kind.referenced_tree())
+    }
+
+    /// Nodes with a path to the tree output: those feeding an output link,
+    /// directly or through other nodes.
+    pub(crate) fn live_nodes(&self) -> HashSet<Id> {
+        let mut live = HashSet::new();
+        let mut pending: Vec<Id> = self
+            .links
+            .iter()
+            .filter(|link| matches!(link.to, Endpoint::Output { .. }))
+            .filter_map(|link| match link.from {
+                Endpoint::Node { node, .. } => Some(node),
+                _ => None,
+            })
+            .collect();
+        while let Some(node) = pending.pop() {
+            if !live.insert(node) {
+                continue;
+            }
+            pending.extend(self.links.iter().filter_map(|link| match (link.from, link.to) {
+                (Endpoint::Node { node: from, .. }, Endpoint::Node { node: to, .. }) if to == node => Some(from),
+                _ => None,
+            }));
+        }
+        live
+    }
+
+    /// A copy without the nodes that cannot reach the output, or `None` when
+    /// every node is already live. Rendering never needs the removed nodes.
+    pub fn without_dead_nodes(&self) -> Option<NodeTree> {
+        let live = self.live_nodes();
+        if self.nodes.iter().all(|node| live.contains(&node.id)) {
+            return None;
+        }
+        let mut pruned = self.clone();
+        pruned.nodes.retain(|node| live.contains(&node.id));
+        pruned.links.retain(|link| {
+            [link.from, link.to].iter().all(|end| match end {
+                Endpoint::Node { node, .. } => live.contains(node),
+                _ => true,
+            })
+        });
+        pruned.input_values.retain(|node, _| live.contains(node));
+        pruned.node_locks.retain(|lock| match lock {
+            NodeLock::Node(node) => live.contains(node),
+            _ => true,
+        });
+        Some(pruned)
+    }
+
+    /// Trees referenced by live nodes only.
+    pub(crate) fn live_dependencies(&self) -> Vec<Id> {
+        let live = self.live_nodes();
+        self.nodes
+            .iter()
+            .filter(|node| live.contains(&node.id))
+            .filter_map(|node| node.kind.referenced_tree())
+            .collect()
     }
 
     pub(crate) fn uses_v2_features(&self) -> bool {

@@ -54,8 +54,6 @@ pub(super) struct GpuViewport {
     pub(super) format: wgpu::TextureFormat,
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
-    #[cfg(test)]
-    pub(super) legacy_pipelines: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub(super) camera_buffer: wgpu::Buffer,
     pub(super) camera_bind: wgpu::BindGroup,
     pub(super) camera_layout: wgpu::BindGroupLayout,
@@ -158,8 +156,6 @@ impl GpuViewport {
             queue,
             extent,
             format,
-            #[cfg(test)]
-            legacy_pipelines: None,
             camera_buffer,
             camera_bind,
             camera_layout,
@@ -264,32 +260,11 @@ impl GpuViewport {
             .map_or(&self.legacy_source, |graph| &graph.recipe.source)
     }
 
-    #[cfg(test)]
-    pub(super) fn prepare_legacy_viewport_for_tests(&mut self) {
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Built-in distance fields"),
-                source: wgpu::ShaderSource::Wgsl(FRACTAL_SHADER.into()),
-            });
-        self.legacy_pipelines = Some(Self::create_viewport_pipelines(
-            &self.device,
-            &shader,
-            &self.camera_layout,
-            self.format,
-            || {},
-        ));
-    }
-
     pub(super) fn viewport_pipelines(
         &self,
     ) -> Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)> {
         if let Some(graph) = &self.graph {
             return Some((graph.main.clone(), graph.progressive.clone()));
-        }
-        #[cfg(test)]
-        if let Some((main, progressive)) = &self.legacy_pipelines {
-            return Some((main.clone(), progressive.clone()));
         }
         None
     }

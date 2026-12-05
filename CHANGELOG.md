@@ -1,4 +1,4 @@
-# MengerVibes · próxima versión
+# MengerVibes 0.5.0
 
 - Se retira Noise Threshold del visor y del render PNG, en GPU y CPU: apenas ahorraba tiempo y oscurecía las sombras profundas.
 - Oclusión ambiental trazada con rayos en GPU y CPU: cuatro rayos por muestra que convergen al refinar, sin las bandas de la versión anterior en fractales complejos. La intensidad es la misma al moverte que en reposo, y por encima de 1 sigue oscureciendo.
