@@ -345,9 +345,8 @@ impl App {
         if let Some(graph) = self.renderer.as_ref().and_then(|renderer| renderer.viewport.graph.as_ref()) {
             uniforms[9] = graph_render::GRAPH_ID;
             uniforms[6] = 0.0;
-            if graph.recipe.owns_mutation {
-                uniforms[96..98].copy_from_slice(&[1.0, 0.0]);
-            }
+            // Graph shaders do not contain the legacy mutation stack.
+            uniforms[96..98].copy_from_slice(&[1.0, 0.0]);
             uniforms[GRAPH_PARAMETER_OFFSET..].copy_from_slice(&graph.recipe.parameters);
         }
         uniforms

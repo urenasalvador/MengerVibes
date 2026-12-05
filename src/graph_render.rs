@@ -17,7 +17,6 @@ pub(super) struct Recipe {
     pub name: String,
     pub source: Arc<str>,
     pub parameters: [f32; PARAMETER_WORDS],
-    pub owns_mutation: bool,
     parameter_slots: Vec<(Id, ParameterSource, MathType)>,
 }
 
@@ -67,6 +66,10 @@ impl Recipe {
     }
 
     pub fn compile(project: &Project, tree: Id) -> Result<Self, String> {
+        Self::compile_with(project, tree, true)
+    }
+
+    fn compile_with(project: &Project, tree: Id, lean: bool) -> Result<Self, String> {
         let authoring = project
             .trees()
             .get(&tree)
@@ -140,6 +143,16 @@ impl Recipe {
             .replace("fn primary_distance_at_level(p: vec3<f32>, level: f32) -> f32 {",
                 "fn primary_distance_at_level(p: vec3<f32>, level: f32) -> f32 {\n    if camera.parameters.y == 8.0 { return mv_field(p, level); }")
             .replace("let folded = camera.parameters.y >= KIFS;", "let folded = camera.parameters.y >= KIFS && camera.parameters.y != 8.0;");
+        // The graph route never evaluates the legacy fractal kernels or the legacy mutation
+        // stack (the uniforms zero it), so keep them out of what the driver has to compile.
+        // The old bodies stay in the text as unreachable functions.
+        if lean {
+            source = source
+            .replace("fn distance_at_level(p: vec3<f32>, level: f32) -> f32 {",
+                "fn distance_at_level(p: vec3<f32>, level: f32) -> f32 {\n    return mv_field(p, level);\n}\nfn unused_legacy_distance_at_level(p: vec3<f32>, level: f32) -> f32 {")
+            .replace("fn primary_distance_at_level(p: vec3<f32>, level: f32) -> f32 {\n    if camera.parameters.y == 8.0 { return mv_field(p, level); }",
+                "fn primary_distance_at_level(p: vec3<f32>, level: f32) -> f32 {\n    return mv_field(p, level);\n}\nfn unused_legacy_primary_distance(p: vec3<f32>, level: f32) -> f32 {");
+        }
         if signed || owns_mutation {
             source = source.replace(
                 "let signed_field = camera.mutation_stack.y > 0.0",
@@ -171,7 +184,6 @@ fn mv_field(position: vec3<f32>, level: f32) -> f32 {{
             name: authoring.name.clone(),
             source: source.into(),
             parameters,
-            owns_mutation,
             parameter_slots,
         })
     }
@@ -210,7 +222,12 @@ impl CompileOnDevice {
         });
         stage_ready();
         let (main, progressive) =
-            GpuViewport::create_viewport_pipelines(device, &shader, &self.layout, self.format, &mut stage_ready);
+            GpuViewport::create_viewport_pipelines_in_parallel(device, &shader, &self.layout, self.format)
+                .inspect_err(|_| {
+                    let _ = pollster::block_on(device.pop_error_scope());
+                })?;
+        stage_ready();
+        stage_ready();
         let (focus, focus_bind) = GpuViewport::create_focus_pipeline(
             device,
             &self.queue,

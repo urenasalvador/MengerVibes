@@ -184,21 +184,26 @@ impl GpuViewport {
         }
     }
 
-    pub(super) fn create_viewport_pipelines(
+    fn viewport_pipeline_layout(
         device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
         camera_layout: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat,
-        mut pipeline_ready: impl FnMut(),
-    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    ) -> wgpu::PipelineLayout {
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Viewport camera and HDRI"),
             bind_group_layouts: &[camera_layout],
             push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        })
+    }
+
+    fn main_viewport_pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Fractal pipeline"),
-            layout: Some(&layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some("vs_main"),
@@ -216,11 +221,17 @@ impl GpuViewport {
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
-        });
-        pipeline_ready();
-        let progress_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        })
+    }
+
+    fn progressive_viewport_pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Progressive fractal"),
-            layout: Some(&layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some("vs_main"),
@@ -249,9 +260,36 @@ impl GpuViewport {
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
+        })
+    }
+
+    /// Builds both viewport pipelines at the same time on two threads. Each
+    /// thread carries its own validation scope (wgpu scopes are per thread);
+    /// the first error found is returned.
+    pub(super) fn create_viewport_pipelines_in_parallel(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        camera_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String> {
+        fn scoped<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let built = build();
+            match pollster::block_on(device.pop_error_scope()) {
+                Some(error) => Err(error.to_string()),
+                None => Ok(built),
+            }
+        }
+        let layout = Self::viewport_pipeline_layout(device, camera_layout);
+        let (main, progressive) = std::thread::scope(|scope| {
+            let main = scope.spawn(|| {
+                scoped(device, || Self::main_viewport_pipeline(device, shader, &layout, format))
+            });
+            let progressive = scoped(device, || Self::progressive_viewport_pipeline(device, shader, &layout));
+            (main.join(), progressive)
         });
-        pipeline_ready();
-        (pipeline, progress_pipeline)
+        let main = main.map_err(|_| "Main viewport pipeline thread panicked".to_string())??;
+        Ok((main, progressive?))
     }
 
     fn active_source(&self) -> &Arc<str> {
