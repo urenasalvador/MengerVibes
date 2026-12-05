@@ -93,7 +93,10 @@ impl App {
 
     pub(crate) fn on_redraw(&mut self, event_loop: &ActiveEventLoop) {
         // Take finished CPU frames first: the early return below must not delay them.
-        self.cpu_viewport.poll(&self.egui_ctx, self.adaptive_viewport.budget_ms);
+        let cpu_denoise = if self.uses_cpu_viewport() && !self.diagnostic { self.output.viewport_denoise } else { None };
+        // Every pass: OIDN runs on its own thread and only the newest pass waits for it.
+        self.cpu_viewport.set_denoise(cpu_denoise, 1);
+        self.cpu_viewport.poll(&self.egui_ctx, self.adaptive_viewport.budget_ms, self.still_sample_target());
         if let Some(renderer) = &mut self.renderer {
             if let Some(Some(stats)) = renderer.viewport.poll_viewport_work() {
                 self.adaptive_viewport.observe(stats);
@@ -236,7 +239,7 @@ impl App {
         // image instead of restarting it, and lowering it below the samples done just stops.
         let target = self.still_sample_target();
         self.gpu_progress.continue_to(target);
-        let denoise_viewport = if viewport_visible && render_region.is_none() && !self.diagnostic && !self.section_active() { self.output.viewport_denoise } else { None };
+        let denoise_viewport = if viewport_visible && !self.diagnostic && !self.section_active() { self.output.viewport_denoise } else { None };
         scene.push(match denoise_viewport { None => 0.0, Some(denoise::Backend::Cpu) => 1.0, Some(denoise::Backend::Gpu) => 2.0 });
         let wants_guiding = viewport_visible && render_region.is_none() && self.output.intelligent_sampling
             && target >= 3 && !self.diagnostic && !self.section_active();
@@ -411,7 +414,7 @@ impl App {
         if denoise_viewport.is_some() && composite_progress && self.gpu_progress.tile == 0 {
             if let Some(renderer) = &mut self.renderer {
                 let wake_window = window.clone();
-                if renderer.viewport.viewport_denoise.start(&renderer.viewport.device, &renderer.viewport.queue, &renderer.viewport.accumulation, render_size,
+                if renderer.viewport.viewport_denoise.start(&renderer.viewport.device, &renderer.viewport.queue, &renderer.viewport.accumulation, gpu_render::region_pixels(render_region, render_size),
                     self.gpu_progress.samples, target, self.output.viewport_denoise_interval, move || wake_window.request_redraw())
                 {
                     window.request_redraw();

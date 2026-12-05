@@ -405,7 +405,7 @@ impl SceneGraph {
                     optics: app.effects.clone(),
                     ortho_scale: None,
                     passepartout: None,
-                    lock_camera_to_view: false,
+                    lock_camera_to_view: true,
                     render_region: false,
                 }),
             ),

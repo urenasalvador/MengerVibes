@@ -19,7 +19,7 @@ pub use cpu::CpuDirect;
 pub use environment::Environment;
 pub use png::{PngTarget, render_png, write_png};
 pub use viewport::{
-    Continuation, ViewportEvent, ViewportFrame, ViewportMode, ViewportProgress, ViewportRenderer,
+    Continuation, HdrFrame, ViewportEvent, ViewportFrame, ViewportMode, ViewportProgress, ViewportRenderer,
     ViewportRequest, ViewportSession,
 };
 

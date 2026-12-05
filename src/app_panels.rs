@@ -273,7 +273,10 @@ impl App {
                 numeric_wheel::drag(ui, &mut self.still_samples, 1..=MAX_SAMPLES, 1.0,
                     |field| field.prefix("Samples "));
             });
-            ui.small("Intelligent ray sampling and Denoise viewport require GPU rendering.");
+            ui.add_enabled_ui(!self.diagnostic, |ui| {
+                denoise::selector(ui, "Denoise viewport", &mut self.output.viewport_denoise);
+            });
+            ui.small("Denoise viewport filters every pass with OIDN on the chosen device. Intelligent ray sampling requires GPU rendering.");
         } else {
             ui.add_enabled_ui(!self.diagnostic && !self.section_active(), |ui| {
                 numeric_wheel::drag(ui, &mut self.still_samples, 1..=MAX_SAMPLES, 1.0,
@@ -327,6 +330,28 @@ impl App {
     pub(crate) fn viewport_diagnostics_ui(&self, ui: &mut egui::Ui) {
         if self.uses_cpu_viewport() {
             ui.small(if self.lighting.path_traced { "CPU viewport · Diffuse path tracing" } else { "CPU viewport · Direct light and shadows" });
+            let cpu = &self.cpu_viewport;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            let still_time = cpu.still_time().map_or_else(|| "—".to_string(), |elapsed| format!("{:.2} s", elapsed.as_secs_f64()));
+            ui.small(format!("Still time: {still_time}"))
+                .on_hover_text("Elapsed time from the first still pass through the final viewport frame, including denoising when enabled.");
+            if let Some(([width, height], ms)) = cpu.navigation_stats() {
+                ui.small(format!("{width} × {height} · {ms:.1} ms CPU · {:.2} M primary rays/s",
+                    f64::from(width) * f64::from(height) / (ms.max(0.001) * 1000.0)));
+            }
+            let target = self.still_sample_target();
+            ui.small(format!("Completed: {} / {target} passes", cpu.completed_passes().min(target)));
+            if let Some((samples, backend)) = cpu.denoise_running() {
+                ui.small(format!("Denoising {samples} spp on {}", backend.label()));
+            }
+            if let Some(frame) = cpu.presented() {
+                ui.small(format!("Denoised pass {}, shown at {}", frame.samples, frame.shown_at));
+                ui.small(format!("Prepare {:.1} ms", frame.prepare_ms))
+                    .on_hover_text("Building the colour, albedo and normal planes for OIDN.");
+                ui.small(format!("OIDN {:.1} ms · Present {:.1} ms", frame.oidn_ms, frame.present_ms))
+                    .on_hover_text("OIDN includes setup and internal transfers. Present is measured from OIDN completion to showing the image.");
+            }
+            if let Some(error) = cpu.denoise_error() { ui.small(error); }
             return;
         }
         // Keep the scroll area stable when measurements appear or disappear.

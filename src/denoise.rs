@@ -70,6 +70,26 @@ impl Frame {
         Ok(Self { width, height, planes })
     }
 
+    /// A frame from the CPU renderer's linear colour and guides, cleaned as `write_tile` does.
+    pub fn from_hdr(hdr: &mengervibes::render_engine::HdrFrame) -> Result<Self, String> {
+        let mut frame = Self::new(hdr.width, hdr.height)?;
+        for (plane, (source, range)) in frame.planes.iter_mut()
+            .zip([(&hdr.color, (0.0, f32::MAX)), (&hdr.albedo, (0.0, 1.0)), (&hdr.normal, (-1.0, 1.0))])
+        {
+            for (pixel, value) in plane.iter_mut().zip(source) {
+                *pixel = value.map(|channel| if channel.is_finite() { channel.clamp(range.0, range.1) } else { 0.0 });
+            }
+        }
+        Ok(frame)
+    }
+
+    /// Runs OIDN and returns the filtered linear colour.
+    pub fn filter_color(mut self, backend: Backend, cancel: &AtomicBool) -> Result<Vec<[f32; 3]>, String> {
+        Runtime::load(backend)?.filter(&mut self, cancel)?;
+        let [color, _, _] = self.planes;
+        Ok(color)
+    }
+
     pub fn write_tile(&mut self, mapped: &[u8], array_stride: usize, row_stride: usize, origin: [u32; 2], size: [u32; 2]) {
         let [width, height] = size.map(|x| x as usize);
         let [x, y] = origin.map(|x| x as usize);

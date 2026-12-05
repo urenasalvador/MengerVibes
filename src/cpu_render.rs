@@ -101,6 +101,54 @@ fn cpu_ambient_occlusion_darkens_occluded_surfaces() {
 }
 
 #[test]
+fn cpu_refinement_carries_denoising_guides_only_when_asked() {
+    use mengervibes::math_graph::{Edit, Project, ProjectSession, menger_study};
+
+    // The framing of the ambient occlusion test, which is known to hit the surface.
+    let [root, cube, level] = menger_study(9, 1.1, [15.0, -22.0, 3.0]);
+    let id = root.id;
+    let mut project = ProjectSession::new(Project::new("CPU guides"));
+    project.transact(0, [root, cube, level].into_iter().map(Edit::PutTree)
+        .chain([Edit::SelectRenderTree(Some(id))])).unwrap();
+    let mut app = crate::App::default();
+    app.camera.position = [1.6, 1.11, 3.2];
+    app.camera.yaw = -0.42;
+    app.camera.pitch = -0.23;
+    let request = Request {
+        width: 32, height: 24, samples: 2, time_limit: Duration::ZERO,
+        uniforms: app.camera_uniforms([32.0, 24.0], Some(0), [0.0; 4], false),
+        environment: None,
+    };
+    let viewport = ViewportRequest {
+        project: project.snapshot(), image: request, projection: [0.0, 0.0, 1.0, 0.0], mode: ViewportMode::Refine,
+    };
+    for guides in [false, true] {
+        let mut last = None;
+        CpuDirect { threads: Some(1), guides, ..Default::default() }
+            .render_viewport(&viewport, &AtomicBool::new(false), &mut |event| {
+                if let ViewportEvent::Frame(frame) = event && frame.latest_bucket.is_none() && frame.completed_samples > 0 {
+                    last = Some(frame);
+                }
+            }).unwrap();
+        let hdr = last.expect("a refinement frame").hdr;
+        if !guides {
+            assert!(hdr.is_none());
+            continue;
+        }
+        let hdr = hdr.expect("guides were requested");
+        let pixels = 32 * 24;
+        assert_eq!((hdr.width, hdr.height), (32, 24));
+        assert!([&hdr.color, &hdr.albedo, &hdr.normal].iter().all(|plane| plane.len() == pixels));
+        let hits = hdr.normal.iter().filter(|rgb| rgb.iter().any(|channel| *channel != 0.0)).count();
+        assert!(hits > 0, "no pixel hit the surface ({hits} of {pixels}): check the test framing");
+        let coloured = hdr.albedo.iter().filter(|rgb| rgb.iter().any(|channel| *channel > 0.0)).count();
+        assert!(coloured > 0, "{hits} pixels hit the surface but none has albedo");
+        assert!(hdr.normal.iter().any(|rgb| rgb.iter().any(|channel| *channel < -0.01)), "no normal points away from +axes");
+        assert_eq!(hdr.encode(&hdr.color).dimensions(), (32, 24));
+    }
+}
+
+#[test]
 fn viewport_publishes_navigation_and_still_frames_on_cpu() {
     use mengervibes::math_graph::{Edit, Project, ProjectSession};
 

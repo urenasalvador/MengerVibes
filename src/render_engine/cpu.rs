@@ -15,7 +15,7 @@ use crate::math_graph::{
 };
 
 use super::{
-    Continuation, Environment, Request, StillRenderer, ViewportEvent, ViewportFrame, ViewportMode,
+    Continuation, Environment, HdrFrame, Request, StillRenderer, ViewportEvent, ViewportFrame, ViewportMode,
     ViewportProgress, ViewportRenderer, ViewportRequest, camera::*, color, environment::{random, studio_radiance}, sampling,
 };
 use super::principled::{Material, path_direction, sun_widening};
@@ -63,6 +63,8 @@ pub struct CpuDirect {
     pub threads: Option<usize>,
     pub navigation_edge: Option<u32>,
     pub reuse_navigation_frame: bool,
+    /// Refinement frames also carry the linear colour and the albedo and normal guides.
+    pub guides: bool,
 }
 
 impl ViewportRenderer for CpuDirect {
@@ -77,6 +79,7 @@ impl ViewportRenderer for CpuDirect {
             self.threads,
             self.navigation_edge,
             self.reuse_navigation_frame,
+            self.guides,
             cancel,
             None,
             emit,
@@ -95,6 +98,7 @@ impl ViewportRenderer for CpuDirect {
             self.threads,
             self.navigation_edge,
             self.reuse_navigation_frame,
+            self.guides,
             cancel,
             Some(continuation),
             emit,
@@ -142,6 +146,7 @@ pub fn render(
         ViewportMode::Refine,
         None,
         None,
+        false,
         |event| {
             if let ViewportEvent::Progress(progress) = event {
                 update(progress.fraction);
@@ -218,6 +223,7 @@ fn render_viewport(
     threads: Option<usize>,
     navigation_edge: Option<u32>,
     reuse_navigation_frame: bool,
+    guides: bool,
     cancel: &AtomicBool,
     continuation: Option<&Continuation>,
     emit: &mut dyn FnMut(ViewportEvent),
@@ -231,6 +237,7 @@ fn render_viewport(
             completed_samples,
             latest_bucket: None,
             image,
+            hdr: None,
         })
     };
     let tree = project.render_tree().ok_or("No render tree selected")?;
@@ -273,6 +280,7 @@ fn render_viewport(
             ViewportMode::Navigation,
             None,
             None,
+            false,
             &mut *emit,
         )?;
         emit(frame(0, preview.image));
@@ -292,6 +300,7 @@ fn render_viewport(
                 ViewportMode::Navigation,
                 None,
                 None,
+                false,
                 |_| {},
             )?;
             emit(frame(0, image.image));
@@ -314,6 +323,7 @@ fn render_viewport(
             ViewportMode::Refine,
             continuation,
             resume,
+            guides,
             &mut *emit,
         )?;
         emit(ViewportEvent::Frame(final_frame));
@@ -771,6 +781,8 @@ struct Bucket {
     y: usize,
     width: usize,
     pixels: Vec<[f32; 4]>,
+    /// Sums over the samples of the albedo and the normal of the first hit, for denoising.
+    guides: Vec<[f32; 6]>,
 }
 
 impl Bucket {
@@ -799,6 +811,7 @@ impl Bucket {
                     y,
                     width: columns,
                     pixels: vec![[0.0; 4]; columns * rows],
+                    guides: vec![[0.0; 6]; columns * rows],
                 });
             }
         }
@@ -815,6 +828,7 @@ fn paint(
     mode: ViewportMode,
     continuation: Option<&Continuation>,
     resume: Option<(Vec<Bucket>, u32)>,
+    guides: bool,
     mut emit: impl FnMut(ViewportEvent),
 ) -> Result<ViewportFrame, String> {
     let progress_event = |fraction| ViewportEvent::Progress(ViewportProgress { mode, fraction });
@@ -827,6 +841,7 @@ fn paint(
     };
     let mut settings = Scene::new(request);
     settings.navigation = mode == ViewportMode::Navigation;
+    settings.guided = guides && mode == ViewportMode::Refine;
     if settings.navigation {
         // A navigation pixel is far larger than a final pixel, so surfaces closer than half
         // of it to the ray count as hit and the march can stop much earlier.
@@ -878,11 +893,11 @@ fn paint(
                     loop {
                         let next = pending.lock().unwrap().next();
                         let Some(bucket) = next else { break };
-                        for (row_index, row) in
-                            bucket.pixels.chunks_exact_mut(bucket.width).enumerate()
-                        {
+                        let rows = bucket.pixels.chunks_exact_mut(bucket.width)
+                            .zip(bucket.guides.chunks_exact_mut(bucket.width));
+                        for (row_index, (row, guide_row)) in rows.enumerate() {
                             let y = bucket.y + row_index;
-                            for (column, pixel) in row.iter_mut().enumerate() {
+                            for (column, (pixel, guide_sum)) in row.iter_mut().zip(guide_row).enumerate() {
                                 if cancel.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
                                     return Ok(());
                                 }
@@ -893,11 +908,15 @@ fn paint(
                                 let v = 1.0 - 2.0 * (y as f32 + 0.5 - dy) / height as f32;
                                 let uv = projection
                                     .map_or([u, v], |p| [(u - p[0]) * p[2], (v - p[1]) * p[2]]);
+                                let mut guide = [0.0; 6];
                                 let color = settings
-                                    .pixel(&mut field, uv, coordinates, sample)
+                                    .pixel_guided(&mut field, uv, coordinates, sample, &mut guide)
                                     .inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
                                 for channel in 0..4 {
                                     pixel[channel] += color[channel];
+                                }
+                                for channel in 0..6 {
+                                    guide_sum[channel] += guide[channel];
                                 }
                             }
                         }
@@ -954,6 +973,7 @@ fn paint(
                             completed_samples: sample,
                             latest_bucket: Some(bucket),
                             image: image.clone(),
+                            hdr: None,
                         }));
                     }
                 }
@@ -991,6 +1011,7 @@ fn paint(
             let frame = ViewportFrame {
                 completed_samples: completed,
                 latest_bucket: None,
+                hdr: settings.guided.then(|| hdr_frame(&buckets, &settings, request, completed)),
                 image,
             };
             emit(progress_event(completed as f32 / samples as f32));
@@ -1038,6 +1059,33 @@ fn encode_image(
         .ok_or("Invalid CPU image buffer".into())
 }
 
+fn hdr_frame(buckets: &[Bucket], settings: &Scene<'_>, request: &Request, completed: u32) -> HdrFrame {
+    let inverse = 1.0 / completed.max(1) as f32;
+    let width = request.width as usize;
+    let pixels = width * request.height as usize;
+    let mut color = vec![[0.0; 3]; pixels];
+    let mut albedo = vec![[0.0; 3]; pixels];
+    let mut normal = vec![[0.0; 3]; pixels];
+    let mut alpha = vec![0u8; pixels];
+    for bucket in buckets {
+        for (row, (values, guides)) in bucket.pixels.chunks_exact(bucket.width)
+            .zip(bucket.guides.chunks_exact(bucket.width)).enumerate()
+        {
+            let start = (bucket.y + row) * width + bucket.x;
+            for (column, (value, guide)) in values.iter().zip(guides).enumerate() {
+                let coverage = (value[3] * inverse).clamp(0.0, 1.0);
+                let factor = inverse / coverage.max(0.00001);
+                let index = start + column;
+                color[index] = [value[0], value[1], value[2]].map(|channel| channel * factor);
+                albedo[index] = [guide[0], guide[1], guide[2]].map(|channel| channel * inverse);
+                normal[index] = [guide[3], guide[4], guide[5]].map(|channel| channel * inverse);
+                alpha[index] = (coverage * 255.0).round() as u8;
+            }
+        }
+    }
+    HdrFrame::new(request.width, request.height, color, albedo, normal, alpha, settings.contrast, settings.uniforms.to_vec())
+}
+
 fn encode_pixel(value: &[f32; 4], settings: &Scene<'_>, inverse: f32) -> [u8; 4] {
     let alpha = (value[3] * inverse).clamp(0.0, 1.0);
     let factor = inverse / alpha.max(0.00001);
@@ -1068,6 +1116,8 @@ struct Scene<'a> {
     /// camera is heading. Ambient occlusion follows the user's setting, probed along the normal
     /// instead of with a random ray.
     navigation: bool,
+    /// Records the albedo and normal of the first hit for denoising.
+    guided: bool,
     /// Size of one pixel of a navigation frame in world units: `[per unit of travel, constant]`.
     pixel_footprint: [f64; 2],
 }
@@ -1109,6 +1159,7 @@ impl<'a> Scene<'a> {
             transparent: u[SCENE_OPTIONS_UNIFORM + 1] > 0.5,
             ambient: std::array::from_fn(|i| u[LIGHTING_UNIFORM_OFFSET + i]),
             navigation: false,
+            guided: false,
             pixel_footprint: [0.0; 2],
         }
     }
@@ -1233,6 +1284,19 @@ impl<'a> Scene<'a> {
         pixel: [u32; 2],
         sample: u32,
     ) -> Result<[f32; 4], String> {
+        self.pixel_guided(field, uv, pixel, sample, &mut [0.0; 6])
+    }
+
+    /// `pixel`, also writing the albedo and the normal of the first hit to `guide`
+    /// (zeros on a miss, as the GPU guide passes).
+    fn pixel_guided(
+        &self,
+        field: &mut DistanceSampler<'_>,
+        uv: [f32; 2],
+        pixel: [u32; 2],
+        sample: u32,
+        guide: &mut [f32; 6],
+    ) -> Result<[f32; 4], String> {
         let (origin, direction) = self.camera_ray(uv, self.lens_offset(pixel, sample));
         let Some(depth) = self.trace(
             field.is_signed(),
@@ -1247,11 +1311,19 @@ impl<'a> Scene<'a> {
                 self.fogged(self.background(direction), 30.0)
             });
         };
-        if self.uniforms[PATH_UNIFORM_OFFSET] > 0.5 && self.uniforms[23] > 0.5 {
+        let path_traced = self.uniforms[PATH_UNIFORM_OFFSET] > 0.5 && self.uniforms[23] > 0.5;
+        if path_traced && !self.guided {
             return self.path_trace(field, origin, direction, depth, pixel, sample);
         }
         let point = along(origin, direction, depth);
         let normal = self.surface_normal(field, point, direction, depth)?;
+        if self.guided {
+            let albedo = self.base_color(normal);
+            *guide = [albedo[0], albedo[1], albedo[2], normal[0] as f32, normal[1] as f32, normal[2] as f32];
+        }
+        if path_traced {
+            return self.path_trace(field, origin, direction, depth, pixel, sample);
+        }
         let view = direction.map(|value| -value);
         let material = Material::new(self.uniforms, self.base_color(normal));
         let ambient = self.ambient_light(normal);

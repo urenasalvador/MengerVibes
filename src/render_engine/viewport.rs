@@ -49,6 +49,43 @@ pub struct ViewportFrame {
     pub completed_samples: u32,
     pub latest_bucket: Option<[u32; 4]>,
     pub image: image::RgbaImage,
+    /// Linear colour and denoising guides of a refinement frame, when the renderer was asked
+    /// for them (`CpuDirect::guides`).
+    pub hdr: Option<HdrFrame>,
+}
+
+/// The accumulated linear image of a refinement frame with its albedo and normal guides, as a
+/// denoiser takes them. Pixels are row-major; normals are world-space in `[-1, 1]`.
+pub struct HdrFrame {
+    pub width: u32,
+    pub height: u32,
+    pub color: Vec<[f32; 3]>,
+    pub albedo: Vec<[f32; 3]>,
+    pub normal: Vec<[f32; 3]>,
+    alpha: Vec<u8>,
+    contrast: f32,
+    uniforms: Vec<f32>,
+}
+
+impl HdrFrame {
+    pub(super) fn new(
+        width: u32, height: u32, color: Vec<[f32; 3]>, albedo: Vec<[f32; 3]>, normal: Vec<[f32; 3]>,
+        alpha: Vec<u8>, contrast: f32, uniforms: Vec<f32>,
+    ) -> Self {
+        Self { width, height, color, albedo, normal, alpha, contrast, uniforms }
+    }
+
+    /// Encodes linear `color` (for example the denoised one) like the viewport image, keeping
+    /// this frame's alpha.
+    pub fn encode(&self, color: &[[f32; 3]]) -> image::RgbaImage {
+        let mut rgba = Vec::with_capacity(color.len() * 4);
+        for (pixel, alpha) in color.iter().zip(&self.alpha) {
+            let [r, g, b] = super::color::encode(*pixel, self.contrast, &self.uniforms);
+            rgba.extend([r, g, b, *alpha]);
+        }
+        image::RgbaImage::from_raw(self.width, self.height, rgba)
+            .unwrap_or_else(|| image::RgbaImage::new(self.width, self.height))
+    }
 }
 
 #[derive(Clone, Copy)]

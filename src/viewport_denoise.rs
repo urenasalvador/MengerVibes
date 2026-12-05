@@ -7,6 +7,7 @@ use crate::denoise::{self, Backend};
 pub(super) const DEFAULT_INTERVAL: u32 = 4;
 
 struct FilteredFrame {
+    origin: [u32; 2],
     width: u32,
     height: u32,
     pixels: Vec<u8>,
@@ -36,7 +37,7 @@ struct Job {
     samples: u32,
 }
 
-fn snapshot_due(last_started: u32, completed: u32, target: u32, interval: u32) -> bool {
+pub(super) fn snapshot_due(last_started: u32, completed: u32, target: u32, interval: u32) -> bool {
     completed > last_started && (last_started == 0 || completed >= target || completed % interval == 0)
 }
 
@@ -108,7 +109,7 @@ impl ViewportDenoise {
     }
 
     pub fn start(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, accumulation: &wgpu::Texture,
-                 [width, height]: [u32; 2], samples: u32, target: u32, interval: u32, wake: impl FnOnce() + Send + 'static) -> bool {
+                 [x, y, width, height]: [u32; 4], samples: u32, target: u32, interval: u32, wake: impl FnOnce() + Send + 'static) -> bool {
         let (Some(mode), Some([albedo, normal])) = (self.mode, self.guides.as_ref()) else { return false; };
         if self.job.is_some() || !self.snapshot_pending(samples, target, interval) { return false; }
         self.last_started = samples;
@@ -123,7 +124,7 @@ impl ViewportDenoise {
         let mut encoder = device.create_command_encoder(&Default::default());
         for (index, texture) in [accumulation, albedo, normal].into_iter().enumerate() {
             encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
+                wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..texture.as_image_copy() },
                 wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout {
                     offset: index as u64 * plane, bytes_per_row: Some(row), rows_per_image: Some(height),
                 } },
@@ -154,7 +155,7 @@ impl ViewportDenoise {
                 let prepared_at = Instant::now();
                 let (pixels, filtered_at) = frame.finish_viewport(mode, &worker_cancel)?;
                 Ok(FilteredFrame {
-                    width, height, pixels,
+                    origin: [x, y], width, height, pixels,
                     timing: ReadySnapshot {
                         samples,
                         readback_ms: (mapped_at - started_at).as_secs_f64() * 1000.0,
@@ -192,7 +193,8 @@ impl ViewportDenoise {
                     self.display = Some(crate::GpuViewport::bind_composite(device, composite, camera, &texture));
                     texture
                 });
-                queue.write_texture(texture.as_image_copy(), &frame.pixels, wgpu::TexelCopyBufferLayout {
+                let [x, y] = frame.origin;
+                queue.write_texture(wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..texture.as_image_copy() }, &frame.pixels, wgpu::TexelCopyBufferLayout {
                     offset: 0, bytes_per_row: Some(frame.width * 8), rows_per_image: Some(frame.height),
                 }, wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 });
                 self.ready = Some(frame.timing);
