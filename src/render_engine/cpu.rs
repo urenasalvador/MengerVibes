@@ -134,8 +134,35 @@ pub fn render(
     request: &Request,
     threads: Option<usize>,
     cancel: &AtomicBool,
-    mut update: impl FnMut(f32),
+    update: impl FnMut(f32),
 ) -> Result<image::RgbaImage, String> {
+    render_with_guides(project, tree, request, threads, false, cancel, update).map(|frame| frame.image)
+}
+
+/// Like `render`, and also returns the linear colour with the albedo and normal guides an
+/// image denoiser takes (`ViewportFrame::hdr`).
+pub fn render_guided(
+    project: &Project,
+    tree: Id,
+    request: &Request,
+    threads: Option<usize>,
+    cancel: &AtomicBool,
+    update: impl FnMut(f32),
+) -> Result<(image::RgbaImage, HdrFrame), String> {
+    let frame = render_with_guides(project, tree, request, threads, true, cancel, update)?;
+    let hdr = frame.hdr.ok_or("The CPU renderer returned no denoising guides")?;
+    Ok((frame.image, hdr))
+}
+
+fn render_with_guides(
+    project: &Project,
+    tree: Id,
+    request: &Request,
+    threads: Option<usize>,
+    guides: bool,
+    cancel: &AtomicBool,
+    mut update: impl FnMut(f32),
+) -> Result<ViewportFrame, String> {
     let field = prepare(project, tree, &request.uniforms, true)?;
     paint(
         &field,
@@ -146,14 +173,13 @@ pub fn render(
         ViewportMode::Refine,
         None,
         None,
-        false,
+        guides,
         |event| {
             if let ViewportEvent::Progress(progress) = event {
                 update(progress.fraction);
             }
         },
     )
-    .map(|frame| frame.image)
 }
 
 fn prepare(

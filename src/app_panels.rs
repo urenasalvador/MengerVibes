@@ -249,9 +249,7 @@ impl App {
                 numeric_wheel::drag(ui, &mut self.output.time_limit, 0.0..=86400.0, 0.1, |field| field.speed(0.1).suffix(" s"))
                     .on_hover_text("Time budget for tracing. 0 is unlimited. Finishes at least one pass over every tile before denoising and saving.");
             });
-            if !self.uses_cpu_viewport() {
-                denoise::selector(ui, "Denoise PNG", &mut self.output.denoise);
-            }
+            denoise::selector(ui, "Denoise PNG", &mut self.output.denoise);
         });
         if !self.section_active() && self.effects.dof_enabled && self.effects.aperture > 0.0 && self.output.samples == 1 {
             ui.small("Use 4 or more PNG samples for smoother depth of field.");

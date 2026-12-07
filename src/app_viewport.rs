@@ -153,7 +153,7 @@ impl App {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut compiling = false;
         if export_cpu {
-            export::spawn_cpu(project, request.shared(), self.output.png_name.clone(), self.output.cpu_threads, cancel.clone(), sender, window.clone());
+            export::spawn_cpu(project, request.shared(), self.output.png_name.clone(), self.output.cpu_threads, request.denoise, cancel.clone(), sender, window.clone());
         } else {
             let Some(renderer) = &self.renderer else { return; };
             let Some(graph) = &renderer.viewport.graph else { return; };
