@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use egui::{Color32, Rect, Sense, Ui, pos2};
-use mengervibes::math_graph::{Area, EditorKind, Id, Layout, SplitAxis};
+use std::collections::BTreeMap;
+
+use mengervibes::math_graph::{Area, EditorKind, Id, Layout, NodeView, SplitAxis};
+
+use super::evaluation;
 
 pub(super) enum AreaEdit {
     Split(Id, SplitAxis),
@@ -183,3 +187,74 @@ pub(super) fn uses_viewport(layout: &Layout) -> bool {
     }
 }
 
+pub(super) fn editor_label(editor: EditorKind) -> &'static str {
+    match editor {
+        EditorKind::Viewport => "Viewport",
+        EditorKind::NodeEditor => "Nodes",
+        EditorKind::Properties => "Properties",
+        EditorKind::Evaluation => "Evaluation",
+        EditorKind::Presets => "Presets",
+        EditorKind::Performance => "Performance",
+    }
+}
+
+pub(super) fn explore_layout() -> Layout {
+    Layout::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 0.70,
+        first: Box::new(Layout::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.57,
+            first: Box::new(Layout::Area(Area::new(EditorKind::Viewport))),
+            second: Box::new(Layout::Area(Area::new(EditorKind::NodeEditor))),
+        }),
+        second: Box::new(Layout::Area(Area::new(EditorKind::Properties))),
+    }
+}
+
+/// Copies `layout` giving every area a new id. Live node views and evaluation panels are copied
+/// under the new ids; an area without a live view keeps the view saved in the layout.
+pub(super) fn copy_layout(
+    layout: &Layout,
+    views: &BTreeMap<Id, NodeView>,
+    editors: &BTreeMap<Id, evaluation::Panel>,
+    copied_views: &mut BTreeMap<Id, NodeView>,
+    copied_editors: &mut BTreeMap<Id, evaluation::Panel>,
+) -> Layout {
+    match layout {
+        Layout::Area(area) => {
+            let mut copy = Area::new(area.editor);
+            copy.node_view = views.get(&area.id).cloned().or_else(|| area.node_view.clone());
+            if let Some(view) = views.get(&area.id) {
+                copied_views.insert(copy.id, view.clone());
+            }
+            let panel = editors.get(&area.id).and_then(|panel| {
+                serde_json::from_value::<evaluation::Panel>(serde_json::to_value(panel).ok()?).ok()
+            });
+            if let Some(panel) = panel {
+                copied_editors.insert(copy.id, panel);
+            }
+            Layout::Area(copy)
+        }
+        Layout::Split { axis, ratio, first, second } => Layout::Split {
+            axis: *axis,
+            ratio: *ratio,
+            first: Box::new(copy_layout(first, views, editors, copied_views, copied_editors)),
+            second: Box::new(copy_layout(second, views, editors, copied_views, copied_editors)),
+        },
+    }
+}
+
+pub(super) fn math_layout() -> Layout {
+    Layout::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 0.44,
+        first: Box::new(Layout::Area(Area::new(EditorKind::Viewport))),
+        second: Box::new(Layout::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.69,
+            first: Box::new(Layout::Area(Area::new(EditorKind::NodeEditor))),
+            second: Box::new(Layout::Area(Area::new(EditorKind::Evaluation))),
+        }),
+    }
+}
