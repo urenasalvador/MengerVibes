@@ -1640,19 +1640,20 @@ impl GraphWorkspace {
                 {
                     ui.data_mut(|data| data.insert_temp(id, draft.clone()));
                 }
+                let current = texture.path.clone();
                 let load = ui
                     .horizontal_wrapped(|ui| {
                         let mut load = ui.button("Load").clicked();
-                        #[cfg(windows)]
                         if ui.button("Browse…").clicked() {
-                            match hdri::choose_file(app.window.as_deref()) {
-                                Ok(Some(path)) => {
-                                    draft = path.to_string_lossy().into_owned();
-                                    load = true;
-                                }
-                                Ok(None) => {}
-                                Err(error) => self.status = error,
-                            }
+                            app.file_browser = Some(crate::file_browser::FileBrowser::open(
+                                super::FileTask::Hdri(id), crate::file_browser::Mode::Open, "Open HDRI panorama",
+                                hdri::HDRI_FILES, Some(current.as_path()).filter(|path| !path.as_os_str().is_empty()),
+                            ));
+                        }
+                        // A panorama chosen in the dialog (on an earlier frame) loads like Load.
+                        if let Some(path) = ui.data_mut(|data| data.remove_temp::<PathBuf>(id.with("picked"))) {
+                            draft = path.to_string_lossy().into_owned();
+                            load = true;
                         }
                         load
                     })

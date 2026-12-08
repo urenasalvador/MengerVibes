@@ -121,8 +121,11 @@ fn new_preset_id() -> Id {
     Id::from_u128((u128::from(millis) << 80) | random)
 }
 
-#[cfg(windows)]
-const PRESET_FILTER: &str = "MengerVibes preset (*.mvpreset, old *.txt)\0*.mvpreset;*.txt\0";
+/// Exports always write `.mvpreset`; imports also accept the old `.txt` presets.
+const PRESET_SAVE_FILES: crate::file_browser::Filter =
+    crate::file_browser::Filter { name: "MengerVibes preset", extensions: &["mvpreset"] };
+const PRESET_OPEN_FILES: crate::file_browser::Filter =
+    crate::file_browser::Filter { name: "MengerVibes preset, old preset", extensions: &["mvpreset", "txt"] };
 
 /// What a `.mvpreset` file holds, in either format: a project with one preset (written by the
 /// export) or an old file with the values and scene settings of a whole project.
@@ -399,62 +402,44 @@ impl GraphWorkspace {
         Ok(report)
     }
 
-    /// Windows: a file dialog (`None` when cancelled). Elsewhere: the path typed in the preset
-    /// path field.
-    #[cfg(windows)]
-    fn pick_preset_file(&self, app: &App, save: bool, suggestion: &str) -> Result<Option<PathBuf>, String> {
-        use crate::file_dialog::{Mode, choose};
-        let (mode, title) = if save { (Mode::Save, "Export Preset") } else { (Mode::Open, "Import Preset") };
-        choose(app.window.as_deref(), mode, title, PRESET_FILTER, save.then(|| Path::new(suggestion)))
-    }
-
-    #[cfg(not(windows))]
-    fn pick_preset_file(&self, _app: &App, _save: bool, _suggestion: &str) -> Result<Option<PathBuf>, String> {
-        Ok(Some(PathBuf::from(self.preset_path.trim())))
-    }
-
-    /// Asks where to write a preset as a `.mvpreset` and writes it. The result is the message
-    /// for the status line.
-    pub(crate) fn export_preset_dialog(&self, app: &App, id: Id) -> String {
+    /// Opens the program's own dialog to export a preset as a `.mvpreset`; `export_chosen`
+    /// writes it once a path is chosen.
+    pub(crate) fn export_preset_dialog(&self, app: &mut App, id: Id) {
         let Some(preset) = self.project().presets().get(&id) else {
-            return "The preset no longer exists".into();
+            app.preset_status = "The preset no longer exists".into();
+            return;
         };
         let stem: String = preset.name.chars()
             .map(|letter| if "\\/:*?\"<>|".contains(letter) || letter.is_control() { '_' } else { letter })
             .collect();
-        let suggestion = format!("{}.mvpreset", if stem.trim().is_empty() { "Preset" } else { stem.trim() });
-        let mut path = match self.pick_preset_file(app, true, &suggestion) {
-            Ok(Some(path)) => path,
-            Ok(None) => return "Export cancelled".into(),
-            Err(error) => return format!("Export failed: {error}"),
-        };
-        if path.extension().is_none() {
-            path.set_extension("mvpreset");
-        }
-        #[cfg(windows)]
-        if path.exists() {
-            let mut message = std::ffi::OsString::from("Replace this preset file?\n\n");
-            message.push(&path);
-            if !crate::file_dialog::confirm(app.window.as_deref(), "Replace Preset", &message) {
-                return "Export cancelled".into();
-            }
-        }
-        match self.export_preset(id, &path) {
+        let suggestion = PathBuf::from(format!("{}.mvpreset", if stem.trim().is_empty() { "Preset" } else { stem.trim() }));
+        app.file_browser = Some(crate::file_browser::FileBrowser::open(
+            super::FileTask::ExportPreset(id), crate::file_browser::Mode::Save, "Export Preset", PRESET_SAVE_FILES, Some(&suggestion),
+        ));
+    }
+
+    /// Writes the preset to the path chosen in the dialog (which already asked before replacing
+    /// a file). The result is the message for the status line.
+    pub(crate) fn export_chosen(&self, id: Id, path: &Path) -> String {
+        match self.export_preset(id, path) {
             Ok(()) => format!("Exported to {}", path.display()),
             Err(error) => format!("Export failed: {error}"),
         }
     }
 
-    /// Asks for a `.mvpreset` and adds its preset to the project. The result is the message for
-    /// the status line.
-    pub(crate) fn import_preset_dialog(&mut self, app: &App) -> String {
-        match self.pick_preset_file(app, false, "") {
-            Ok(Some(path)) => match self.import_preset_file(&path) {
-                Ok(Some(_)) => "Preset imported".into(),
-                Ok(None) => "Nothing imported".into(),
-                Err(error) => format!("Import failed: {error}"),
-            },
-            Ok(None) => "Import cancelled".into(),
+    /// Opens the program's own dialog to import a `.mvpreset` (or an old `.txt` preset).
+    pub(crate) fn import_preset_dialog(&self, app: &mut App) {
+        app.file_browser = Some(crate::file_browser::FileBrowser::open(
+            super::FileTask::ImportPreset, crate::file_browser::Mode::Open, "Import Preset", PRESET_OPEN_FILES, None,
+        ));
+    }
+
+    /// Adds the preset of the chosen file to the project. The result is the message for the
+    /// status line.
+    pub(crate) fn import_chosen(&mut self, path: &Path) -> String {
+        match self.import_preset_file(path) {
+            Ok(Some(_)) => "Preset imported".into(),
+            Ok(None) => "Nothing imported".into(),
             Err(error) => format!("Import failed: {error}"),
         }
     }

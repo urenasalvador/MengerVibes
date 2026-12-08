@@ -93,7 +93,7 @@ impl App {
                 .into();
             }
             Action::Export(id) => {
-                self.preset_status = workspace.export_preset_dialog(self, id);
+                workspace.export_preset_dialog(self, id);
             }
         }
         self.graph_workspace = workspace;

@@ -15,7 +15,7 @@ use std::{sync::atomic::AtomicBool, time::Duration};
 
 use crate::math_graph::{Id, Project};
 
-pub use cpu::CpuDirect;
+pub use cpu::{CpuDirect, Preview, PreviewDetail, PreviewFrame, PreviewView};
 pub use environment::Environment;
 pub use png::{PngTarget, render_png, write_png};
 pub use viewport::{

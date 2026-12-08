@@ -2,16 +2,9 @@
 
 use std::{path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 
-#[cfg(windows)]
-pub(super) fn choose_file(window: Option<&winit::window::Window>) -> Result<Option<PathBuf>, String> {
-    crate::file_dialog::choose(
-        window,
-        crate::file_dialog::Mode::Open,
-        "Open HDRI panorama",
-        "Radiance HDR (*.hdr)\0*.hdr\0",
-        None,
-    )
-}
+/// The panoramas the program's own file dialog lists.
+pub(super) const HDRI_FILES: crate::file_browser::Filter =
+    crate::file_browser::Filter { name: "Radiance HDR", extensions: &["hdr"] };
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Panorama {

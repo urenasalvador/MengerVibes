@@ -21,8 +21,11 @@ use super::{
 use super::principled::{Material, path_direction, sun_widening};
 
 const MAX_PIXELS: usize = 16_777_216;
-const BUCKET_WIDTH: usize = 32;
-const BUCKET_HEIGHT: usize = 16;
+/// Square bucket sides: the viewport's, a still render's, and a still render's from 3000 px.
+const VIEWPORT_BUCKET: usize = 16;
+const STILL_BUCKET: usize = 32;
+const LARGE_STILL_BUCKET: usize = 64;
+const LARGE_STILL_SIDE: usize = 3000;
 const PREVIEW_WIDTH_UNIFORM: usize = 53;
 const MAX_FIELD_COST: u64 = 16_384;
 const MAX_RAY_STEPS: usize = 3072;
@@ -136,7 +139,77 @@ pub fn render(
     cancel: &AtomicBool,
     update: impl FnMut(f32),
 ) -> Result<image::RgbaImage, String> {
-    render_with_guides(project, tree, request, threads, false, cancel, update).map(|frame| frame.image)
+    render_with_guides(project, tree, request, threads, false, cancel, update, None).map(|frame| frame.image)
+}
+
+/// What a progressive PNG preview hands out: the image so far and, when the consumer asked
+/// for it, the reduced linear colour with guides so it can denoise the preview.
+pub struct PreviewFrame {
+    /// `None` when only the working buckets changed.
+    pub image: Option<image::RgbaImage>,
+    pub hdr: Option<HdrFrame>,
+    /// The buckets being traced now, as `[x0, y0, x1, y1]` fractions of the image.
+    pub active: Vec<[f32; 4]>,
+    /// The region the viewer is zoomed into, at the render's own resolution.
+    pub detail: Option<PreviewDetail>,
+}
+
+/// A crop of the accumulated image at full resolution, for a zoomed preview (1:1).
+pub struct PreviewDetail {
+    /// `[x0, y0, x1, y1]` fractions of the image that `image` covers.
+    pub region: [f32; 4],
+    pub image: image::RgbaImage,
+    /// The same crop in linear colour with guides, when the consumer can denoise it.
+    pub hdr: Option<HdrFrame>,
+}
+
+/// The region of the image the viewer wants at full resolution, set by the app and read by
+/// the render between passes. `None`: the reduced preview is enough.
+#[derive(Default)]
+pub struct PreviewView {
+    region: Mutex<Option<[f32; 4]>>,
+    version: AtomicU32,
+}
+
+impl PreviewView {
+    pub fn set(&self, region: Option<[f32; 4]>) {
+        *self.region.lock().unwrap() = region;
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (u32, Option<[f32; 4]>) {
+        (self.version.load(Ordering::Relaxed), *self.region.lock().unwrap())
+    }
+}
+
+/// What the workers tell the preview: a bucket started, or finished (with its reduced pixels
+/// in the first pass, so the preview fills in bucket by bucket).
+enum PreviewEvent {
+    Started([usize; 4]),
+    Done([usize; 4], Option<(u32, u32, image::RgbaImage)>),
+}
+
+/// The consumer of a progressive preview. `send` gets an image after a pass, at most once a
+/// second; `wants_hdr` is asked at the end of every pass and, when true, `send` gets the guided
+/// frame at once (a denoiser that is free).
+pub struct Preview<'a> {
+    pub send: &'a mut dyn FnMut(PreviewFrame),
+    pub wants_hdr: &'a dyn Fn() -> bool,
+    pub view: &'a PreviewView,
+}
+
+/// Like `render`, and after a pass (at most once a second) also hands `preview` the image
+/// accumulated so far, reduced to `PREVIEW_MAX_SIDE`. Nothing is encoded without a callback.
+pub fn render_previewing(
+    project: &Project,
+    tree: Id,
+    request: &Request,
+    threads: Option<usize>,
+    cancel: &AtomicBool,
+    update: impl FnMut(f32),
+    preview: Preview<'_>,
+) -> Result<image::RgbaImage, String> {
+    render_with_guides(project, tree, request, threads, false, cancel, update, Some(preview)).map(|frame| frame.image)
 }
 
 /// Like `render`, and also returns the linear colour with the albedo and normal guides an
@@ -149,7 +222,20 @@ pub fn render_guided(
     cancel: &AtomicBool,
     update: impl FnMut(f32),
 ) -> Result<(image::RgbaImage, HdrFrame), String> {
-    let frame = render_with_guides(project, tree, request, threads, true, cancel, update)?;
+    render_guided_previewing(project, tree, request, threads, cancel, update, None)
+}
+
+/// `render_guided` with the optional progressive preview of `render_previewing`.
+pub fn render_guided_previewing(
+    project: &Project,
+    tree: Id,
+    request: &Request,
+    threads: Option<usize>,
+    cancel: &AtomicBool,
+    update: impl FnMut(f32),
+    preview: Option<Preview<'_>>,
+) -> Result<(image::RgbaImage, HdrFrame), String> {
+    let frame = render_with_guides(project, tree, request, threads, true, cancel, update, preview)?;
     let hdr = frame.hdr.ok_or("The CPU renderer returned no denoising guides")?;
     Ok((frame.image, hdr))
 }
@@ -162,6 +248,7 @@ fn render_with_guides(
     guides: bool,
     cancel: &AtomicBool,
     mut update: impl FnMut(f32),
+    preview: Option<Preview<'_>>,
 ) -> Result<ViewportFrame, String> {
     let field = prepare(project, tree, &request.uniforms, true)?;
     paint(
@@ -174,6 +261,7 @@ fn render_with_guides(
         None,
         None,
         guides,
+        preview,
         |event| {
             if let ViewportEvent::Progress(progress) = event {
                 update(progress.fraction);
@@ -307,6 +395,7 @@ fn render_viewport(
             None,
             None,
             false,
+            None,
             &mut *emit,
         )?;
         emit(frame(0, preview.image));
@@ -327,6 +416,7 @@ fn render_viewport(
                 None,
                 None,
                 false,
+                None,
                 |_| {},
             )?;
             emit(frame(0, image.image));
@@ -350,6 +440,7 @@ fn render_viewport(
             continuation,
             resume,
             guides,
+            None,
             &mut *emit,
         )?;
         emit(ViewportEvent::Frame(final_frame));
@@ -812,21 +903,25 @@ struct Bucket {
 }
 
 impl Bucket {
-    /// Tile size for an image. Small navigation frames are cut into finer tiles so
-    /// every worker has several to take; large images keep the full-size tiles.
-    fn tile_size(width: usize, height: usize, workers: usize) -> (usize, usize) {
-        let (mut tile_width, mut tile_height) = (BUCKET_WIDTH, BUCKET_HEIGHT);
-        while tile_width > 4
-            && width.div_ceil(tile_width) * height.div_ceil(tile_height) < workers * 4
-        {
-            tile_width /= 2;
-            tile_height = (tile_height / 2).max(2);
+    /// Square bucket side for an image. The viewport uses 16 px and halves while a worker
+    /// would get fewer than 4 buckets; a still render uses 32 px (64 px from 3000 px) and
+    /// halves while it would get fewer than 8, so the last buckets of a pass stay short.
+    fn tile_size(width: usize, height: usize, workers: usize, still: bool) -> (usize, usize) {
+        let (mut side, per_worker) = match (still, width.max(height) >= LARGE_STILL_SIDE) {
+            (false, _) => (VIEWPORT_BUCKET, 4),
+            (true, false) => (STILL_BUCKET, 8),
+            (true, true) => (LARGE_STILL_BUCKET, 8),
+        };
+        while side > 4 && width.div_ceil(side) * height.div_ceil(side) < workers * per_worker {
+            side /= 2;
         }
-        (tile_width, tile_height)
+        (side, side)
     }
 
-    fn grid(width: usize, height: usize, workers: usize) -> Vec<Self> {
-        let (tile_width, tile_height) = Self::tile_size(width, height, workers);
+    /// Square buckets taken from the centre outwards, like Blender. Each bucket carries its
+    /// own position, so a saved accumulation stays valid whatever grid made it.
+    fn grid_for(width: usize, height: usize, workers: usize, still: bool) -> Vec<Self> {
+        let (tile_width, tile_height) = Self::tile_size(width, height, workers, still);
         let mut buckets = Vec::new();
         for y in (0..height).step_by(tile_height) {
             let rows = tile_height.min(height - y);
@@ -841,6 +936,13 @@ impl Bucket {
                 });
             }
         }
+        let (centre_x, centre_y) = (width as i64 / 2, height as i64 / 2);
+        buckets.sort_by_key(|bucket| {
+            let rows = (bucket.pixels.len() / bucket.width) as i64;
+            let dx = bucket.x as i64 + bucket.width as i64 / 2 - centre_x;
+            let dy = bucket.y as i64 + rows / 2 - centre_y;
+            dx * dx + dy * dy
+        });
         buckets
     }
 }
@@ -855,8 +957,13 @@ fn paint(
     continuation: Option<&Continuation>,
     resume: Option<(Vec<Bucket>, u32)>,
     guides: bool,
+    mut preview: Option<Preview<'_>>,
     mut emit: impl FnMut(ViewportEvent),
 ) -> Result<ViewportFrame, String> {
+    let mut last_preview: Option<Instant> = None;
+    // The last full-resolution image of a pass, which zoomed previews are cropped from.
+    let mut snapshot: Option<image::RgbaImage> = None;
+    let mut seen_view = 0u32;
     let progress_event = |fraction| ViewportEvent::Progress(ViewportProgress { mode, fraction });
     let (width, height) = (request.width as usize, request.height as usize);
     let Some(pixels) = width
@@ -889,7 +996,7 @@ fn paint(
         .clamp(1, maximum);
     let (mut buckets, mut completed) = resume
         .filter(|(buckets, _)| buckets.iter().map(|bucket| bucket.pixels.len()).sum::<usize>() == pixels)
-        .unwrap_or_else(|| (Bucket::grid(width, height, wanted), 0));
+        .unwrap_or_else(|| (Bucket::grid_for(width, height, wanted, projection.is_none()), 0));
     let workers = wanted.min(buckets.len());
     let trace_fraction = if projection.is_some() && mode == ViewportMode::Refine {
         0.9
@@ -907,6 +1014,9 @@ fn paint(
         let pending = Mutex::new(buckets.iter_mut());
         let publish_buckets = projection.is_some() && mode == ViewportMode::Refine;
         let inverse_samples = 1.0 / (sample + 1) as f32;
+        let preview_pass = preview.is_some();
+        let (preview_events, preview_inbox) = std::sync::mpsc::channel::<PreviewEvent>();
+        let (preview_width, preview_height, preview_step) = preview_size(request.width, request.height);
         std::thread::scope(|scope| -> Result<(), String> {
             let (working, completion) = std::sync::mpsc::channel();
             let mut jobs = Vec::new();
@@ -914,11 +1024,16 @@ fn paint(
                 let (settings, completed_pixels, failed, pending) =
                     (&settings, &completed_pixels, &failed, &pending);
                 let working = working.clone();
+                let events = preview_pass.then(|| preview_events.clone());
                 jobs.push(scope.spawn(move || -> Result<(), String> {
                     let mut field = field.sampler();
                     loop {
                         let next = pending.lock().unwrap().next();
                         let Some(bucket) = next else { break };
+                        let area = [bucket.x, bucket.y, bucket.width, bucket.pixels.len() / bucket.width];
+                        if let Some(events) = &events {
+                            let _ = events.send(PreviewEvent::Started(area));
+                        }
                         let rows = bucket.pixels.chunks_exact_mut(bucket.width)
                             .zip(bucket.guides.chunks_exact_mut(bucket.width));
                         for (row_index, (row, guide_row)) in rows.enumerate() {
@@ -958,12 +1073,21 @@ fn paint(
                             );
                             let _ = working.send((bucket.x as u32, bucket.y as u32, tile));
                         }
+                        if let Some(events) = &events {
+                            let tile = (sample == 0).then(|| preview_tile(bucket, preview_step, settings)).flatten();
+                            let _ = events.send(PreviewEvent::Done(area, tile));
+                        }
                         completed_pixels.fetch_add(bucket.pixels.len() as u32, Ordering::Relaxed);
                     }
                     Ok(())
                 }));
             }
             drop(working);
+            drop(preview_events);
+            let mut active: Vec<[usize; 4]> = Vec::new();
+            let mut preview_partial = (preview_pass && sample == 0)
+                .then(|| image::RgbaImage::from_pixel(preview_width, preview_height, image::Rgba([20, 20, 20, 255])));
+            let mut last_bucket_send = Instant::now();
             let mut progress = 0;
             let mut partial = publish_buckets.then(|| image::RgbaImage::new(request.width, request.height));
             let mut latest_bucket = None;
@@ -978,6 +1102,54 @@ fn paint(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                while let Ok(event) = preview_inbox.try_recv() {
+                    match event {
+                        PreviewEvent::Started(area) => active.push(area),
+                        PreviewEvent::Done(area, tile) => {
+                            active.retain(|other| *other != area);
+                            if let (Some((x, y, tile)), Some(image)) = (tile, preview_partial.as_mut()) {
+                                image::imageops::replace(image, &tile, i64::from(x), i64::from(y));
+                            }
+                        }
+                    }
+                }
+                if let Some(consumer) = preview.as_mut()
+                    && last_bucket_send.elapsed() >= Duration::from_millis(250)
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    last_bucket_send = Instant::now();
+                    let active = active.iter()
+                        .map(|[x, y, w, h]| [
+                            *x as f32 / width as f32, *y as f32 / height as f32,
+                            (x + w) as f32 / width as f32, (y + h) as f32 / height as f32,
+                        ])
+                        .collect();
+                    (consumer.send)(PreviewFrame { image: preview_partial.clone(), hdr: None, active, detail: None });
+                }
+                // The viewer zoomed or panned: crop the last full pass at once, whatever the
+                // workers are doing. Until a first pass exists the request waits.
+                if let Some(consumer) = preview.as_mut()
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    let (version, region) = consumer.view.get();
+                    if version != seen_view {
+                        match (region, snapshot.as_ref()) {
+                            (None, _) => seen_view = version,
+                            (Some(region), Some(snapshot)) => {
+                                seen_view = version;
+                                let detail = crop_detail(snapshot, region, None);
+                                let active = active.iter()
+                                    .map(|[x, y, w, h]| [
+                                        *x as f32 / width as f32, *y as f32 / height as f32,
+                                        (x + w) as f32 / width as f32, (y + h) as f32 / height as f32,
+                                    ])
+                                    .collect();
+                                (consumer.send)(PreviewFrame { image: None, hdr: None, active, detail: Some(detail) });
+                            }
+                            (Some(_), None) => {}
+                        }
+                    }
                 }
                 if last_update.elapsed() < Duration::from_millis(80) {
                     continue;
@@ -1050,8 +1222,142 @@ fn paint(
             emit(ViewportEvent::Frame(frame));
         } else {
             emit(progress_event(completed as f32 / samples as f32));
+            if let Some(consumer) = preview.as_mut() {
+                // OIDN filters the preview at the end of every pass, the first included.
+                let hdr_wanted = settings.guided && (consumer.wants_hdr)();
+                if hdr_wanted || last_preview.is_none_or(|at| at.elapsed() >= PREVIEW_INTERVAL) {
+                    let image = preview_image(&buckets, &settings, request, completed);
+                    let (full_width, full_height) = (request.width, request.height);
+                    let step = preview_size(full_width, full_height).2;
+                    if step > 1 {
+                        snapshot = encode_image(&buckets, &settings, request, completed, cancel, |_| {}).ok();
+                    }
+                    let detail = consumer.view.get().1.zip(snapshot.as_ref()).map(|(region, snapshot)| {
+                        let hdr_rect = hdr_wanted.then(|| pixel_rect(full_width, full_height, region));
+                        let hdr = hdr_rect.map(|rect| preview_hdr(&buckets, &settings, completed, rect, 1));
+                        crop_detail(snapshot, region, hdr)
+                    });
+                    // A denoiser takes the zoomed crop when there is one, else the reduced image.
+                    let hdr = (hdr_wanted && detail.is_none())
+                        .then(|| preview_hdr(&buckets, &settings, completed, (0, 0, full_width, full_height), step));
+                    (consumer.send)(PreviewFrame { image: Some(image), hdr, active: Vec::new(), detail });
+                    last_preview = Some(Instant::now());
+                }
+            }
         }
     }
+}
+
+/// Longest side of the progressive PNG preview; larger renders are sampled down to it.
+pub const PREVIEW_MAX_SIDE: u32 = 1024;
+const PREVIEW_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Size of the preview and the pixel step that reaches it.
+fn preview_size(width: u32, height: u32) -> (u32, u32, usize) {
+    let step = width.max(height).div_ceil(PREVIEW_MAX_SIDE).max(1);
+    (width.div_ceil(step), height.div_ceil(step), step as usize)
+}
+
+/// The finished first-pass pixels of a bucket that the preview keeps (every `step`-th),
+/// with the corner they go to in the preview.
+fn preview_tile(bucket: &Bucket, step: usize, settings: &Scene<'_>) -> Option<(u32, u32, image::RgbaImage)> {
+    let rows = bucket.pixels.len() / bucket.width;
+    let columns: Vec<usize> = (bucket.x..bucket.x + bucket.width).filter(|x| x % step == 0).collect();
+    let lines: Vec<usize> = (bucket.y..bucket.y + rows).filter(|y| y % step == 0).collect();
+    if columns.is_empty() || lines.is_empty() {
+        return None;
+    }
+    let mut tile = image::RgbaImage::new(columns.len() as u32, lines.len() as u32);
+    for (ty, y) in lines.iter().enumerate() {
+        for (tx, x) in columns.iter().enumerate() {
+            let value = &bucket.pixels[(y - bucket.y) * bucket.width + (x - bucket.x)];
+            tile.put_pixel(tx as u32, ty as u32, image::Rgba(encode_pixel(value, settings, 1.0)));
+        }
+    }
+    Some(((columns[0] / step) as u32, (lines[0] / step) as u32, tile))
+}
+
+/// The linear colour and guides of every `step`-th pixel, for denoising the preview.
+fn preview_hdr(
+    buckets: &[Bucket], settings: &Scene<'_>, completed: u32,
+    rect: (u32, u32, u32, u32), step: usize,
+) -> HdrFrame {
+    let (rect_x, rect_y, rect_width, rect_height) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
+    let (width, height) = (rect_width.div_ceil(step) as u32, rect_height.div_ceil(step) as u32);
+    let inverse = 1.0 / completed.max(1) as f32;
+    let pixels = width as usize * height as usize;
+    let (mut color, mut albedo, mut normal) = (vec![[0.0; 3]; pixels], vec![[0.0; 3]; pixels], vec![[0.0; 3]; pixels]);
+    let mut alpha = vec![0u8; pixels];
+    for bucket in buckets {
+        let bucket_rows = bucket.pixels.len() / bucket.width;
+        if bucket.x >= rect_x + rect_width || bucket.x + bucket.width <= rect_x
+            || bucket.y >= rect_y + rect_height || bucket.y + bucket_rows <= rect_y
+        {
+            continue;
+        }
+        for (row, (values, guides)) in bucket.pixels.chunks_exact(bucket.width)
+            .zip(bucket.guides.chunks_exact(bucket.width)).enumerate()
+        {
+            let y = bucket.y + row;
+            if y < rect_y || y >= rect_y + rect_height || (y - rect_y) % step != 0 { continue; }
+            for (column, (value, guide)) in values.iter().zip(guides).enumerate() {
+                let x = bucket.x + column;
+                if x < rect_x || x >= rect_x + rect_width || (x - rect_x) % step != 0 { continue; }
+                let coverage = (value[3] * inverse).clamp(0.0, 1.0);
+                let factor = inverse / coverage.max(0.00001);
+                let index = ((y - rect_y) / step) * width as usize + (x - rect_x) / step;
+                color[index] = [value[0], value[1], value[2]].map(|channel| channel * factor);
+                albedo[index] = [guide[0], guide[1], guide[2]].map(|channel| channel * inverse);
+                normal[index] = [guide[3], guide[4], guide[5]].map(|channel| channel * inverse);
+                alpha[index] = (coverage * 255.0).round() as u8;
+            }
+        }
+    }
+    HdrFrame::new(width, height, color, albedo, normal, alpha, settings.contrast, settings.uniforms.to_vec())
+}
+
+/// The pixel rectangle `(x, y, width, height)` of a region given as image fractions, rounded
+/// outwards and at least one pixel.
+fn pixel_rect(width: u32, height: u32, region: [f32; 4]) -> (u32, u32, u32, u32) {
+    let low = |fraction: f32, size: u32| ((fraction.clamp(0.0, 1.0) * size as f32).floor() as u32).min(size - 1);
+    let (x0, y0) = (low(region[0], width), low(region[1], height));
+    let x1 = ((region[2].clamp(0.0, 1.0) * width as f32).ceil() as u32).clamp(x0 + 1, width);
+    let y1 = ((region[3].clamp(0.0, 1.0) * height as f32).ceil() as u32).clamp(y0 + 1, height);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// A full-resolution crop of `snapshot` for `region`, with the region it really covers.
+fn crop_detail(snapshot: &image::RgbaImage, region: [f32; 4], hdr: Option<HdrFrame>) -> PreviewDetail {
+    let (width, height) = (snapshot.width(), snapshot.height());
+    let (x, y, crop_width, crop_height) = pixel_rect(width, height, region);
+    PreviewDetail {
+        region: [
+            x as f32 / width as f32, y as f32 / height as f32,
+            (x + crop_width) as f32 / width as f32, (y + crop_height) as f32 / height as f32,
+        ],
+        image: image::imageops::crop_imm(snapshot, x, y, crop_width, crop_height).to_image(),
+        hdr,
+    }
+}
+
+/// The accumulated colour of every `step`-th pixel, with the final image's colour management.
+fn preview_image(buckets: &[Bucket], settings: &Scene<'_>, request: &Request, completed: u32) -> image::RgbaImage {
+    let (width, height, step) = preview_size(request.width, request.height);
+    let inverse = 1.0 / completed.max(1) as f32;
+    let mut image = image::RgbaImage::new(width, height);
+    for bucket in buckets {
+        for (row, values) in bucket.pixels.chunks_exact(bucket.width).enumerate() {
+            let y = bucket.y + row;
+            if y % step != 0 { continue; }
+            for (column, value) in values.iter().enumerate() {
+                let x = bucket.x + column;
+                if x % step == 0 {
+                    image.put_pixel((x / step) as u32, (y / step) as u32, image::Rgba(encode_pixel(value, settings, inverse)));
+                }
+            }
+        }
+    }
+    image
 }
 
 fn encode_image(

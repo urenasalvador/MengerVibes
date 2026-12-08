@@ -152,15 +152,19 @@ impl App {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut compiling = false;
+        let view = Arc::new(mengervibes::render_engine::PreviewView::default());
         if export_cpu {
-            export::spawn_cpu(project, request.shared(), self.output.png_name.clone(), self.output.cpu_threads, request.denoise, cancel.clone(), sender, window.clone());
+            export::spawn_cpu(project, request.shared(), self.output.png_name.clone(), self.output.cpu_threads, request.denoise, cancel.clone(), sender, window.clone(), view.clone());
         } else {
             let Some(renderer) = &self.renderer else { return; };
             let Some(graph) = &renderer.viewport.graph else { return; };
             compiling = graph.export.get().is_none();
             export::spawn_gpu(project, graph.recipe.tree, renderer.viewport.device.clone(), renderer.viewport.queue.clone(), graph.export.clone(), graph.recipe.source.clone(), request, self.output.png_name.clone(), cancel.clone(), sender, window.clone());
         }
-        self.render_job = Some(RenderJob { receiver, cancel, compiling });
+        // The viewport goes blank and stops refining: the PNG render has every core, and the
+        // empty frame shows at once that it started. It restarts when the render ends.
+        if export_cpu { self.cpu_viewport.clear(); }
+        self.render_job = Some(RenderJob { receiver, cancel, compiling, preview: None, preview_buckets: Vec::new(), zoom: Default::default(), detail: None, view, requested: None });
         self.keys.clear();
         self.looking = false;
         self.camera.velocity = [0.0; 3];

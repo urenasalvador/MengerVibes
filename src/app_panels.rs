@@ -23,6 +23,7 @@ impl App {
         self.graph_workspace = workspace;
         self.about.show(ctx, self.event_proxy.as_ref());
         self.close_dialog_ui(ctx);
+        self.file_browser_ui(ctx);
         self.speed_notice(ctx);
     }
 
@@ -114,7 +115,22 @@ impl App {
 
     /// While About or the close dialog is open, or a PNG render runs, the camera and the
     /// shortcuts stay still.
-    pub(crate) fn input_blocked(&self) -> bool { self.about.open || self.close_dialog || self.render_job.is_some() }
+    pub(crate) fn input_blocked(&self) -> bool {
+        self.about.open || self.close_dialog || self.file_browser.is_some() || self.render_job.is_some()
+    }
+
+    /// The program's own Open/Save dialog, drawn while one is open. When a path is chosen the
+    /// workspace runs the task the dialog was opened for; a cancelled dialog does nothing.
+    pub(crate) fn file_browser_ui(&mut self, ctx: &egui::Context) {
+        let Some(outcome) = self.file_browser.as_mut().and_then(|browser| browser.ui(ctx)) else { return };
+        let Some(browser) = self.file_browser.take() else { return };
+        if let crate::file_browser::Outcome::Chosen(path) = outcome {
+            let mut workspace = std::mem::take(&mut self.graph_workspace);
+            workspace.file_chosen(self, browser.into_purpose(), path);
+            self.graph_workspace = workspace;
+        }
+        ctx.request_repaint();
+    }
 
     pub(crate) fn about_button(&mut self, ui: &mut egui::Ui) {
         if ui.small_button("About").clicked() {

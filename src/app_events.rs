@@ -107,8 +107,18 @@ impl App {
         }
         if let Some(job) = &mut self.render_job {
             let mut finished = None;
+            // Only the newest preview is kept; older ones in the channel are dropped unread.
+            let mut newest_preview = None;
+            let mut newest_detail = None;
             while let Ok(update) = job.receiver.try_recv() {
                 match update {
+                    export::Update::Preview(image) => newest_preview = Some(image),
+                    export::Update::PreviewBuckets(buckets) => job.preview_buckets = buckets,
+                    export::Update::PreviewDetail(image, region) => newest_detail = Some((image, region)),
+                    export::Update::PreviewDenoising => {}
+                    export::Update::PreviewDenoised(image) => {
+                        if let Some(image) = image { newest_preview = Some(image); }
+                    }
                     export::Update::Compiling(fraction) => {
                         job.compiling = true;
                         self.output.progress = fraction;
@@ -126,6 +136,21 @@ impl App {
                         self.output.status = format!("Denoising PNG on {}…", backend.label());
                     }
                     export::Update::Finished(result) => finished = Some(result),
+                }
+            }
+            if let Some((image, region)) = newest_detail {
+                let size = [image.width() as usize, image.height() as usize];
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                // Exact pixels when zoomed in, not smoothed.
+                let texture = self.egui_ctx.load_texture("PNG preview detail", pixels, egui::TextureOptions::NEAREST);
+                job.detail = Some((texture, region));
+            }
+            if let Some(image) = newest_preview {
+                let size = [image.width() as usize, image.height() as usize];
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                match &mut job.preview {
+                    Some(texture) => texture.set(pixels, egui::TextureOptions::LINEAR),
+                    None => job.preview = Some(self.egui_ctx.load_texture("PNG preview", pixels, egui::TextureOptions::LINEAR)),
                 }
             }
             if let Some(result) = finished {
